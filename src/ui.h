@@ -4,7 +4,7 @@
 #include "nm.h"
 #include "qr.h"
 
-enum { V_DEVICES, V_WIFI, V_CONNECTIONS, V_COUNT }; /* views */
+enum { V_DEVICES, V_WIFI, V_CONNECTIONS, V_DIAG, V_COUNT }; /* views */
 
 typedef void (*MenuCb)(int idx, gpointer ud);            /* idx -1: cancelled */
 typedef void (*PromptCb)(const char *text, gpointer ud); /* NULL: cancelled */
@@ -19,7 +19,7 @@ int ui_view(void);
 void ui_set_view(int v); /* wraps around */
 void ui_cycle_view(int dir);
 /* selected item of the current view: interface (Devices), SSID (Wi-Fi) or UUID
- * (Connections); NULL = none */
+ * (Connections), tool name (Diagnostics); NULL = none */
 const char *ui_selected_key(void);
 void ui_move(int delta);
 void ui_set_search(const char *s);

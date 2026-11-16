@@ -2,6 +2,7 @@
 #include "config.h"
 #include "agent.h"
 #include "conn.h"
+#include "diag.h"
 #include "nm.h"
 #include "qr.h"
 #include "tray.h"
@@ -623,6 +624,168 @@ static void edit_conn(NMRemoteConnection *rc) {
   edit_menu(ed, 0);
 }
 
+/* ---------- WireGuard peers: list → add / edit (4 prompts) / remove ---------- */
+
+enum { PE_KEY, PE_ENDPOINT, PE_ALLOWED, PE_KEEPALIVE, PE_STEPS };
+
+typedef struct {
+  char *uuid;
+  int idx; /* -1 = new */
+  int step;
+  char *v[PE_STEPS];
+} PeerEdit;
+
+static void peer_edit_free(PeerEdit *e) {
+  g_free(e->uuid);
+  for (int i = 0; i < PE_STEPS; i++)
+    g_free(e->v[i]);
+  g_free(e);
+}
+
+static NMSettingWireGuard *wg_of(NMRemoteConnection *rc) {
+  return rc ? NM_SETTING_WIREGUARD(nm_connection_get_setting(NM_CONNECTION(rc), NM_TYPE_SETTING_WIREGUARD)) : NULL;
+}
+
+static void peers_menu(const char *uuid);
+static void peer_ask(PeerEdit *e);
+
+static void peer_prompt_cb(const char *text, gpointer ud) {
+  PeerEdit *e = ud;
+  if (!text) {
+    peers_menu(e->uuid);
+    peer_edit_free(e);
+    return;
+  }
+  g_free(e->v[e->step]);
+  e->v[e->step] = g_strstrip(g_strdup(text));
+  if (++e->step < PE_STEPS) {
+    peer_ask(e);
+    return;
+  }
+  NMRemoteConnection *rc = conn_find(e->uuid);
+  WgPeerSpec spec = {e->v[PE_KEY], e->v[PE_ENDPOINT], e->v[PE_ALLOWED], e->v[PE_KEEPALIVE]};
+  g_autoptr(GError) err = NULL;
+  if (!rc) {
+    app_log(LOG_WARN, "The connection was deleted meanwhile");
+  } else if (!wg_peer_set(rc, e->idx, &spec, &err)) {
+    app_log(LOG_WARN, "%s", err->message);
+    e->step = g_str_has_prefix(err->message, "Invalid endpoint") ? PE_ENDPOINT
+            : g_str_has_prefix(err->message, "Invalid allowed") ? PE_ALLOWED
+            : g_str_has_prefix(err->message, "Invalid keepalive") ? PE_KEEPALIVE : PE_KEY;
+    peer_ask(e);
+    return;
+  }
+  peer_edit_free(e);
+}
+
+static void peer_ask(PeerEdit *e) {
+  static const char *texts[] = {
+    "Peer's public key (44 characters):",
+    "Endpoint host:port, e.g. vpn.example.com:51820. Empty = the peer connects to us.",
+    "Allowed IPs, comma separated. 0.0.0.0/0, ::/0 = all traffic through this peer.",
+    "Persistent keepalive in seconds (25 behind NAT), 0 or empty = off:",
+  };
+  g_autofree char *title = g_strdup_printf("%s peer (%d/%d)", e->idx < 0 ? "Add" : "Edit", e->step + 1, PE_STEPS);
+  ui_prompt(title, texts[e->step], e->v[e->step] ? e->v[e->step] : "", FALSE, NULL, peer_prompt_cb, e, NULL);
+}
+
+static void peer_edit(const char *uuid, int idx) {
+  PeerEdit *e = g_new0(PeerEdit, 1);
+  e->uuid = g_strdup(uuid);
+  e->idx = idx;
+  NMSettingWireGuard *s = wg_of(conn_find(uuid));
+  if (s && idx >= 0) { /* start from the current values */
+    NMWireGuardPeer *p = nm_setting_wireguard_get_peer(s, idx);
+    GString *ips = g_string_new(NULL);
+    for (guint j = 0; j < nm_wireguard_peer_get_allowed_ips_len(p); j++)
+      g_string_append_printf(ips, "%s%s", j ? ", " : "", nm_wireguard_peer_get_allowed_ip(p, j, NULL));
+    e->v[PE_KEY] = g_strdup(nm_wireguard_peer_get_public_key(p));
+    e->v[PE_ENDPOINT] = g_strdup(nm_wireguard_peer_get_endpoint(p));
+    e->v[PE_ALLOWED] = g_string_free(ips, FALSE);
+    e->v[PE_KEEPALIVE] = g_strdup_printf("%u", nm_wireguard_peer_get_persistent_keepalive(p));
+  } else {
+    e->v[PE_KEEPALIVE] = g_strdup("25");
+  }
+  peer_ask(e);
+}
+
+typedef struct {
+  char *uuid;
+  int idx;
+} PeerRef;
+
+static void peer_ref_free(PeerRef *r) {
+  g_free(r->uuid);
+  g_free(r);
+}
+
+static PeerRef *peer_ref(const char *uuid, int idx) {
+  PeerRef *r = g_new0(PeerRef, 1);
+  r->uuid = g_strdup(uuid);
+  r->idx = idx;
+  return r;
+}
+
+static void peer_remove_cb(int idx, gpointer ud) {
+  PeerRef *r = ud;
+  NMRemoteConnection *rc = conn_find(r->uuid);
+  g_autoptr(GError) err = NULL;
+  if (idx == 0 && rc && !wg_peer_remove(rc, r->idx, &err))
+    app_log(LOG_WARN, "%s", err->message);
+  peers_menu(r->uuid);
+}
+
+static void peer_cb(int idx, gpointer ud) {
+  PeerRef *r = ud;
+  if (idx == 0) {
+    peer_edit(r->uuid, r->idx);
+  } else if (idx == 1) {
+    g_autofree char *msg = g_strdup_printf("Remove peer %d from this connection? It is applied right away.", r->idx + 1);
+    char *items[] = {"Remove", "Cancel", NULL};
+    ui_menu("Remove peer", msg, items, 1, NULL, peer_remove_cb, peer_ref(r->uuid, r->idx),
+            (GDestroyNotify)peer_ref_free);
+  } else {
+    peers_menu(r->uuid);
+  }
+}
+
+static void peers_cb(int idx, gpointer ud) {
+  const char *uuid = ud;
+  NMSettingWireGuard *s = wg_of(conn_find(uuid));
+  if (idx < 0 || !s)
+    return;
+  if ((guint)idx == nm_setting_wireguard_get_peers_len(s)) {
+    peer_edit(uuid, -1);
+    return;
+  }
+  char *items[] = {"Edit…", "Remove…", NULL};
+  g_autofree char *title = g_strdup_printf("Peer %d", idx + 1);
+  ui_menu(title, nm_wireguard_peer_get_public_key(nm_setting_wireguard_get_peer(s, idx)), items, 0, NULL, peer_cb,
+          peer_ref(uuid, idx), (GDestroyNotify)peer_ref_free);
+}
+
+static void peers_menu(const char *uuid) {
+  NMRemoteConnection *rc = conn_find(uuid);
+  NMSettingWireGuard *s = wg_of(rc);
+  if (!s) {
+    app_log(LOG_INFO, "Peers exist only on WireGuard connections");
+    return;
+  }
+  GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
+  for (guint i = 0; i < nm_setting_wireguard_get_peers_len(s); i++) {
+    NMWireGuardPeer *p = nm_setting_wireguard_get_peer(s, i);
+    const char *ep = nm_wireguard_peer_get_endpoint(p);
+    g_ptr_array_add(labels, g_strdup_printf("Peer %u  %.8s…  %s", i + 1, nm_wireguard_peer_get_public_key(p),
+                                            ep ? ep : "(no endpoint)"));
+  }
+  g_ptr_array_add(labels, g_strdup("Add peer…"));
+  g_ptr_array_add(labels, NULL);
+  g_autofree char *title = g_strdup_printf("Peers of %s", nm_connection_get_id(NM_CONNECTION(rc)));
+  ui_menu(title, "Changes are saved and applied right away.", (char **)labels->pdata, 0, NULL, peers_cb,
+          g_strdup(uuid), g_free);
+  g_ptr_array_unref(labels);
+}
+
 /* ---------- connection actions ---------- */
 
 static void delete_cb(int idx, gpointer ud) {
@@ -641,12 +804,12 @@ static void delete_conn(NMRemoteConnection *rc) {
 
 /* ---------- item menu (device or network) ---------- */
 
-enum { A_CONNECT, A_DISCONNECT, A_FORGET, A_SHARE, A_EDIT, A_DELETE };
+enum { A_CONNECT, A_DISCONNECT, A_FORGET, A_SHARE, A_EDIT, A_DELETE, A_PEERS };
 
 typedef struct {
   int view;
   char *key; /* interface or SSID */
-  int acts[4];
+  int acts[5];
 } ActMenu;
 
 static void act_menu_free(ActMenu *m) {
@@ -667,6 +830,7 @@ static void act_menu_cb(int idx, gpointer ud) {
     case A_DISCONNECT: conn_deactivate(rc); break;
     case A_EDIT: edit_conn(rc); break;
     case A_DELETE: delete_conn(rc); break;
+    case A_PEERS: peers_menu(m->key); break;
     }
     return;
   }
@@ -695,7 +859,7 @@ static void item_menu(const char *key) {
   ActMenu *m = g_new0(ActMenu, 1);
   m->view = ui_view();
   m->key = g_strdup(key);
-  char *items[5] = {NULL};
+  char *items[6] = {NULL};
   int n = 0;
   const char *text = NULL;
   g_autoptr(NetAp) a = NULL;
@@ -708,6 +872,10 @@ static void item_menu(const char *key) {
       m->acts[n++] = ac ? A_DISCONNECT : A_CONNECT;
       items[n] = "Edit…";
       m->acts[n++] = A_EDIT;
+      if (wg_of(rc)) {
+        items[n] = "Peers…";
+        m->acts[n++] = A_PEERS;
+      }
       items[n] = "Delete…";
       m->acts[n++] = A_DELETE;
     }
@@ -791,8 +959,10 @@ static void show_help(void) {
           "gateway, routes, DNS (save, or save and apply live)\n"
           "c/d  activate / deactivate    X  delete    I  import a WireGuard .conf\n"
           "W  new WireGuard connection (generates the key pair, shows this side's public key)\n"
+          "p  WireGuard peers: add, edit, remove (saved and applied right away)\n"
           "WireGuard handshakes need root: allow `/usr/bin/wg show` in sudoers (NOPASSWD), then enable in o\n"
-          "w  Wi-Fi on/off    1-3  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
+          "Diagnostics: ⏎ run (asks the target)  r  run again  x  stop — ping, mtr, DNS, port, public IP\n"
+          "w  Wi-Fi on/off    1-4  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
           "Mouse: click selects, right-click opens the menu. Header and footer are clickable.\n"
@@ -874,6 +1044,34 @@ static void wizard_ask(WgWizard *z) {
   ui_prompt(title, steps[z->step].text, cur, FALSE, NULL, wizard_cb, z, NULL);
 }
 
+/* ---------- diagnostics ---------- */
+
+static int diag_tool(const char *name) {
+  for (int t = 0; name && t < D_COUNT; t++)
+    if (g_str_equal(diag_get(t)->name, name))
+      return t;
+  return -1;
+}
+
+static void diag_target_cb(const char *text, gpointer ud) {
+  int t = GPOINTER_TO_INT(ud);
+  if (text && *text)
+    diag_run(t, text);
+}
+
+/* ask for the target (last one or a sensible default), or run right away */
+static void diag_start(int t, gboolean ask) {
+  const DiagRun *r = diag_get(t);
+  if (!r->prompt) {
+    diag_run(t, NULL);
+  } else if (ask || !r->target) {
+    ui_prompt(r->name, r->prompt, r->target ? r->target : r->def_target, FALSE, NULL, diag_target_cb,
+              GINT_TO_POINTER(t), NULL);
+  } else {
+    diag_run(t, r->target);
+  }
+}
+
 static void import_cb(const char *text, gpointer ud) {
   (void)ud;
   if (text && *text)
@@ -901,7 +1099,7 @@ static void handle_key(const ncinput *ni) {
   case NCKEY_HOME: case 'g': ui_move(-100000); return;
   case NCKEY_END: case 'G': ui_move(100000); return;
   case NCKEY_TAB: set_view(ui_view() + (ncinput_shift_p(ni) ? -1 : 1)); return;
-  case '1': case '2': case '3': set_view(k - '1'); return;
+  case '1': case '2': case '3': case '4': set_view(k - '1'); return;
   case 'o': settings_menu(0); return;
   case 'w': wifi_set_enabled(!wifi_enabled()); return;
   case 's': wifi_scan(); return;
@@ -924,6 +1122,18 @@ static void handle_key(const ncinput *ni) {
   const char *key = ui_selected_key();
   if (!key)
     return;
+  if (ui_view() == V_DIAG) {
+    int t = diag_tool(key);
+    if (t < 0)
+      return;
+    if (k == NCKEY_ENTER || k == '\n' || k == '\r' || k == ' ')
+      diag_start(t, TRUE);
+    else if (k == 'r')
+      diag_start(t, FALSE);
+    else if (k == 'x')
+      diag_stop(t);
+    return;
+  }
   if (k == NCKEY_ENTER || k == '\n' || k == '\r' || k == ' ') {
     item_menu(key);
     return;
@@ -937,6 +1147,7 @@ static void handle_key(const ncinput *ni) {
     case 'd': conn_deactivate(rc); break;
     case 'e': edit_conn(rc); break;
     case 'X': delete_conn(rc); break;
+    case 'p': peers_menu(key); break;
     }
     return;
   }

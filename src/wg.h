@@ -34,3 +34,11 @@ char *wg_pubkey(const char *privkey, GError **err);
 /* this side's public key, derived from the stored private key; NULL while
  * loading, "" if not readable */
 const char *wg_own_pubkey(NMRemoteConnection *rc);
+
+/* peers of a saved WireGuard connection; saved and applied right away
+ * (when NetworkManager can't apply live, reconnecting does) */
+typedef struct {
+  const char *public_key, *endpoint, *allowed_ips, *keepalive; /* endpoint/keepalive may be empty */
+} WgPeerSpec;
+gboolean wg_peer_set(NMRemoteConnection *rc, int idx, const WgPeerSpec *spec, GError **err); /* idx -1 = add */
+gboolean wg_peer_remove(NMRemoteConnection *rc, guint idx, GError **err);

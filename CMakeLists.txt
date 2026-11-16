@@ -20,6 +20,7 @@ add_executable(network-manager
   src/qr.c
   src/conn.c
   src/wg.c
+  src/diag.c
   src/config.c)
 target_link_libraries(network-manager PRIVATE PkgConfig::DEPS)
 target_compile_options(network-manager PRIVATE -Wall -Wextra)

@@ -36,15 +36,17 @@ Done:
 - `agent.c` NMSecretAgentOld subclass (TUI only): psk (wpa-psk/sae) + 802.1X password via `ui_secret`; prompt tag `secret:<path>:<setting>` for cancel. Header `<nm-secret-agent-old.h>` is not in `NetworkManager.h`
 - `conn.c` saved connections: list (active first), type labels, activate/deactivate/delete; editing on a `nm_simple_connection_new_clone` copy (method, addresses, gateway, DNS, search, ignore-auto-dns per family) → `conn_save`: verify + update2 TO_DISK (stored secrets survive an update without them — tested) + optional `nm_device_reapply_async(dev, NULL…)` for live apply (NM refuses some keys, e.g. `wireguard.mtu` → logged as "reconnect"); also routes (`dest/prefix [via gw] [metric n]`), MTU (wired/wireless/wireguard setting), metered, autoconnect + priority
 - `wg.c` WireGuard: import via `nm_conn_wireguard_import` (autoconnect off; refuses a 2nd profile for the same interface), iface transfer from sysfs; per-peer handshake/transfer only via `sudo -n /usr/bin/wg show <if> dump` when setting `wg_sudo` is on (kernel needs CAP_NET_ADMIN; tried every 5 s while shown, stops after one refusal). Peers/endpoint/allowed IPs from NMSettingWireGuard. Create (`W` wizard → `wg_create`): key pair via `wg genkey`/`wg pubkey` (libnm has no Curve25519; works unprivileged), private key system-owned, addresses split per family (family without one = disabled), optional peer (keepalive 25 with endpoint), autoconnect off. Own public key in details = `wg pubkey` of the private key from get_secrets (cached per UUID)
-- `ui.c` views Devices · Wi-Fi · Connections (per-view selection by key: iface / SSID / UUID), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
+- WireGuard peers (`p`): `wg_peer_set`/`wg_peer_remove` **read the secrets first (get_secrets → `nm_connection_update_secrets` on the copy while it still has all peers), then change peers and save with secrets** — NM 1.46 dropped ALL WireGuard secrets (private key too) when a peer was removed via an update without secrets. Editing an existing peer keeps its stored preshared key. Plain editor saves (no peer change) keep secrets (tested)
+- `diag.c` Diagnostics: ping (`ping -c 5 -n -W 2 --`), mtr (`--report --report-wide --show-ips -c 5 --`, ~10 s), DNS via GResolver (A/AAAA, MX, NS, TXT; PTR for addresses), TCP port check via GSocketClient (5 s), public IP via curl (api.ipify.org v4/v6, ipinfo.io JSON picked by regex). argv, never a shell; stale callbacks of a restarted run are dropped by `G_IO_ERROR_CANCELLED` / process identity
+- `ui.c` views Devices · Wi-Fi · Connections · Diagnostics (per-view selection by key: iface / SSID / UUID / tool name), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
 - `main.c` log, keys, item menu, IP/DNS editor (one menu, both families, Save / Save and apply / Discard), `--share SSID` / `--share-hotspot`, D-Bus `io.github.network_manager.UI` `Share(s)` at `/io/github/network_manager/UI` ("" = hotspot), Wi-Fi password prompt before new secured connects, settings, loop · `config.c` `[settings]` bools
 - `tray.c` `--tray`: icon `network-manager[-offline]-symbolic`, menu = Wi-Fi switch, hotspot switch (`wifi_hotspot_resume`: saved one or hostname + random password) + share, networks (unsaved secured → NM asks an agent, i.e. GNOME Shell's dialog) + share current, wired switches; share = UI.Share + `RaiseUi` signal if the TUI is open, else spawn it with `--share…` · `gnome-shell-extension/` left click open/raise/close, right click menu, raises the window on `RaiseUi`
 - `qr.c` `WIFI:T:…;S:…;P:…;H:true;;` text (escapes `\ ; , : "`) + libqrencode → `ui_info_qr` draws it with ▀ half blocks, real black/white; share = saved password via `wifi_saved_password` (get_secrets), open networks directly, hotspot via its menu
 - `data/` icons + `.desktop.in`; CMake installs binary, icons, extension, .desktop
 
 Planned:
-- connection editor: zone, clone, import/export · WireGuard: add/edit peers on existing connections · `vpn.c` plugin VPNs · enterprise Wi-Fi
-- `diag.c` ping/mtr/dns/port/public IP · `traffic.c` `/sys/class/net/*/statistics` sampling · `lan.c` LAN scan
+- connection editor: zone, clone, import/export · WireGuard preshared keys in the UI · `vpn.c` plugin VPNs · enterprise Wi-Fi
+- diagnostics: latency graph, connectivity check / captive portal · `traffic.c` `/sys/class/net/*/statistics` sampling · `lan.c` LAN scan
 - `smart.c` rules (shared by TUI + tray; pause in tray while TUI owns `…UI` name, like audio-manager)
 
 ## Notes
@@ -58,6 +60,7 @@ Planned:
 - No `nm_device_get_ifindex` in libnm: identify devices by iface name.
 - Never print WireGuard private keys in tests: compare `nmcli -s -g wireguard.private-key con show X | wg pubkey` against the expected public key (base64 ends in `=`: use `cut -d= -f2-`).
 - QR check: write the `Qr` as PGM in a harness and decode with `python3 -I` + `cv2.QRCodeDetector` (installed).
+- Harness pitfall (bit twice): `f(..., call(&e), e)` reads `e` before the call fills it — evaluate the call first.
 - Harness trick for static functions: `#include "…/src/wifi.c"` in a scratch file, stub `app_log`/`app_dirty`, check with `nm_connection_verify()`.
 - TUI can't run headless (`script`, no tmux): notcurses init blocks on terminal queries. Test the model with a scratch harness linking `nm.c`.
 - notcurses 3.0.7: lone Esc arrives as Alt+next key (see bluetooth-manager `main.c`).

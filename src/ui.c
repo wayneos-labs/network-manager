@@ -2,6 +2,7 @@
 #include "app.h"
 #include "config.h"
 #include "conn.h"
+#include "diag.h"
 #include "nm.h"
 #include "qr.h"
 #include "wg.h"
@@ -28,7 +29,7 @@
 static struct notcurses *nc;
 static struct ncplane *P;
 
-static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi", "Connections"};
+static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi", "Connections", "Diagnostics"};
 static int view;
 /* per view: selected item's key (interface / SSID), follows it across list changes */
 static char *sel_key[V_COUNT];
@@ -236,6 +237,13 @@ static gint dev_cmp(gconstpointer a, gconstpointer b) {
 /* items of the current view: NMDevice* / NMRemoteConnection* (borrowed) or NetAp* (owned) */
 static GPtrArray *visible(void) {
   g_autofree char *needle = search ? g_utf8_casefold(search, -1) : NULL;
+  if (view == V_DIAG) {
+    GPtrArray *tools = g_ptr_array_new();
+    for (int t = 0; t < D_COUNT; t++)
+      if (!needle || match(diag_get(t)->name, needle))
+        g_ptr_array_add(tools, (gpointer)diag_get(t));
+    return tools;
+  }
   if (view == V_CONNECTIONS) {
     GPtrArray *conns = conn_list(); /* already sorted */
     for (guint i = conns->len; needle && i > 0; i--) {
@@ -265,6 +273,8 @@ static GPtrArray *visible(void) {
 static const char *item_key(gpointer item) {
   if (view == V_CONNECTIONS)
     return nm_connection_get_uuid(item);
+  if (view == V_DIAG)
+    return ((DiagRun *)item)->name;
   return view == V_WIFI ? ((NetAp *)item)->ssid : nm_device_get_iface(item);
 }
 
@@ -427,9 +437,30 @@ static void draw_conn_row(int y, int x, int w, NMConnection *c, gboolean sel) {
   }
 }
 
+static uint32_t diag_color(const DiagRun *r) {
+  return r->state == DS_RUNNING ? C_YELLOW : r->state == DS_OK ? C_GREEN : r->state == DS_FAIL ? C_RED : C_DIM;
+}
+
+static void draw_diag_row(int y, int x, int w, const DiagRun *r, gboolean sel) {
+  row_start(y, x, w, r->name, sel);
+  if (r->state == DS_RUNNING)
+    put(y, x + 2, 1, C_YELLOW, "●");
+  int right = MIN(w / 2, STATE_W);
+  int nw = w - 4 - right - 1;
+  bold(r->state == DS_RUNNING);
+  int n = put(y, x + 4, nw, C_TEXT, r->name);
+  bold(FALSE);
+  if (r->target)
+    putf(y, x + 4 + n, nw - n, C_DIM, " · %s", r->target);
+  const char *sum = r->state == DS_RUNNING ? "running…" : r->summary ? r->summary : "⏎ run";
+  put(y, x + w - right, right - 1, diag_color(r), sum);
+}
+
 static const char *empty_msg(void) {
   if (search)
     return "No matches — Esc: clear search";
+  if (view == V_DIAG)
+    return "";
   if (!net_client())
     return "Connecting to NetworkManager…";
   if (!net_running())
@@ -472,7 +503,8 @@ static void draw_list(int y, int x, int h, int w) {
   int inner = h - 3;
   bg(C_BG);
   gboolean wifi = view == V_WIFI;
-  put(y + 1, x + 2, w - 4, C_DIM, wifi ? "   Network" : view == V_CONNECTIONS ? "   Name" : "   Interface");
+  put(y + 1, x + 2, w - 4, C_DIM, wifi ? "   Network" : view == V_CONNECTIONS ? "   Name"
+                                   : view == V_DIAG ? "   Tool" : "   Interface");
   put(y + 1, x + w - 1 - MIN((w - 2) / 2, wifi ? SIGNAL_W : STATE_W), STATE_W, C_DIM, wifi ? "Signal" : "State");
 
   if (!n) {
@@ -492,6 +524,8 @@ static void draw_list(int y, int x, int h, int w) {
       draw_ap_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
     else if (view == V_CONNECTIONS)
       draw_conn_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
+    else if (view == V_DIAG)
+      draw_diag_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
     else
       draw_dev_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
   }
@@ -750,6 +784,30 @@ static void conn_details(Cursor *c, NMRemoteConnection *rc) {
   ip_setting_rows(c, nm_connection_get_setting_ip6_config(con), "IPv6");
 }
 
+/* output tail that fits; long lines are cut, not wrapped (mtr's table) */
+static void diag_details(Cursor *c, const DiagRun *r) {
+  bold(TRUE);
+  put(c->y++, c->x, c->w, C_TEXT, r->name);
+  bold(FALSE);
+  kv(c, "Target", C_TEXT, r->target);
+  static const char *states[] = {"not run yet", "running…", "done", "failed"};
+  g_autofree char *st = r->summary && r->state != DS_RUNNING ? g_strdup_printf("%s — %s", states[r->state], r->summary)
+                                                            : g_strdup(states[r->state]);
+  kv(c, "Status", diag_color(r), st);
+  if (r->state == DS_IDLE) {
+    kv(c, "Keys", C_DIM, r->prompt ? "⏎ choose a target and run" : "⏎ run");
+    return;
+  }
+  section(c, "Output");
+  g_auto(GStrv) lines = g_strsplit(r->out ? r->out->str : "", "\n", -1);
+  int n = g_strv_length(lines);
+  while (n > 0 && !*lines[n - 1])
+    n--;
+  int room = c->bottom - c->y;
+  for (int i = MAX(0, n - room); i < n && row_ok(c); i++)
+    put(c->y++, c->x + 1, c->w - 1, C_SUB, lines[i]);
+}
+
 static void draw_details(int y, int x, int h, int w) {
   bg(C_BG);
   box(y, x, h, w, C_BORDER, C_BG, " Details ", C_BLUE);
@@ -757,6 +815,10 @@ static void draw_details(int y, int x, int h, int w) {
   NMDevice *d = view == V_DEVICES ? net_device(key) : NULL;
   g_autoptr(NetAp) a = view == V_WIFI ? wifi_find(key) : NULL;
   NMRemoteConnection *rc = view == V_CONNECTIONS ? conn_find(key) : NULL;
+  const DiagRun *dr = NULL;
+  for (int t = 0; view == V_DIAG && key && t < D_COUNT; t++)
+    if (g_str_equal(diag_get(t)->name, key))
+      dr = diag_get(t);
   Cursor c = {.y = y + 1, .x = x + 2, .w = w - 4, .bottom = y + h - 1};
   bg(C_BG);
   if (d)
@@ -765,6 +827,8 @@ static void draw_details(int y, int x, int h, int w) {
     ap_details(&c, a);
   else if (rc)
     conn_details(&c, rc);
+  else if (dr)
+    diag_details(&c, dr);
   else
     put(y + 2, x + 3, w - 6, C_DIM, view == V_WIFI ? "Select a network" : view == V_CONNECTIONS ? "Select a connection"
                                                                                            : "Select a device");
@@ -859,12 +923,19 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
+  [V_DIAG] = {
+    {{"⏎", "run", NCKEY_ENTER},    {"↑↓", "select", 0}},
+    {{"r", "run again", 'r'},      {"x", "stop", 'x'}},
+    {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
+    {{"/", "search", '/'},         {"o", "settings", 'o'}},
+    {{"?", "help", '?'},           {"q", "quit", 'q'}},
+  },
   [V_CONNECTIONS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "activate", 'c'},       {"d", "deactivate", 'd'}},
     {{"e", "edit", 'e'},    {"X", "delete", 'X'}},
     {{"W", "new WireGuard", 'W'},  {"I", "import WireGuard", 'I'}},
-    {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
+    {{"p", "WireGuard peers", 'p'}, {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
