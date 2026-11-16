@@ -65,7 +65,7 @@ network-manager --tray
 or start **Network Manager** from the app drawer (installed as `share/applications/network-manager.desktop`). It runs in the background; the top-bar icon comes from the bundled GNOME Shell extension `network-manager@wayneos-labs.github.io`:
 
 - **Left-click**: opens the terminal UI (gnome-terminal, or `x-terminal-emulator`); if it is open but behind other windows, brings it to the front; if it is already in front, closes it.
-- **Right-click menu**: open the UI, Wi-Fi switch, hotspot switch (the saved hotspot, or a new one named after this machine) and its QR code, the nearest networks (click connects; GNOME's password dialog asks for new secured ones), *Share … (QR code)* for the network you are on, a switch per wired device, quit.
+- **Right-click menu**: open the UI, Wi-Fi switch, hotspot switch (the saved hotspot, or a new one named after this machine) and its QR code, the nearest networks (click connects; GNOME's password dialog asks for new secured ones), *Share … (QR code)* for the network you are on, a switch per wired device, a switch per VPN (OpenVPN, L2TP, WireGuard, …; passwords and one-time codes are asked by GNOME's VPN dialog, or by the terminal UI while it is open), quit.
 - **Icon**: up/down arrows, dimmed while not online.
 - QR codes need a terminal: the menu shows them in the open terminal UI (and raises it) or opens one.
 - Starting it again (e.g. from the app drawer) just opens the terminal UI.
@@ -161,7 +161,7 @@ A single `Esc` only takes effect together with the next key press (a notcurses 3
 | Action | Effect |
 |---|---|
 | Left click | Open the terminal UI, raise it, or close it when it is in front |
-| Right click | Menu: Wi-Fi and hotspot switches, networks, QR share, wired devices, quit |
+| Right click | Menu: Wi-Fi and hotspot switches, networks, QR share, wired devices, VPNs, quit |
 
 ## Configuration
 

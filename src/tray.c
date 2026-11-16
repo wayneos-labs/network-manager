@@ -1,6 +1,7 @@
 #include "tray.h"
 #include "app.h"
 #include "config.h"
+#include "conn.h"
 #include "nm.h"
 #include "wifi.h"
 #include <gio/gio.h>
@@ -14,6 +15,7 @@
 #define TRAY_PATH  "/io/github/network_manager/Tray"
 #define TRAY_IFACE "io.github.network_manager.Tray"
 #define MAX_MENU_NETWORKS 8
+#define MAX_MENU_VPNS 10
 
 enum { M_SEPARATOR = 1 << 0, M_DISABLED = 1 << 1, M_CHECK = 1 << 2, M_CHECKED = 1 << 3 };
 
@@ -249,6 +251,40 @@ static void wired_section(void) {
     menu_add(NULL, M_SEPARATOR, NULL, NULL, NULL);
 }
 
+/* by UUID: the menu is rebuilt on every open, a VPN may be gone meanwhile */
+static void vpn_cb(gpointer ud) {
+  NMRemoteConnection *rc = conn_find(ud);
+  if (!rc)
+    app_log(LOG_WARN, "That VPN connection no longer exists");
+  else if (conn_active(NM_CONNECTION(rc)))
+    conn_deactivate(rc);
+  else
+    conn_activate(rc); /* passwords / one-time codes: GNOME's dialog, or the TUI's agent while it's open */
+}
+
+static gboolean is_vpn(NMConnection *c) {
+  const char *t = nm_connection_get_connection_type(c);
+  return g_strcmp0(t, NM_SETTING_VPN_SETTING_NAME) == 0 || g_strcmp0(t, NM_SETTING_WIREGUARD_SETTING_NAME) == 0;
+}
+
+/* a switch per saved VPN (plugin VPNs and WireGuard), active ones first */
+static void vpn_section(void) {
+  g_autoptr(GPtrArray) conns = conn_list();
+  int n = 0;
+  for (guint i = 0; i < conns->len && n < MAX_MENU_VPNS; i++) {
+    NMConnection *c = conns->pdata[i];
+    if (!is_vpn(c))
+      continue;
+    NMActiveConnection *ac = conn_active(c);
+    gboolean up = ac && nm_active_connection_get_state(ac) == NM_ACTIVE_CONNECTION_STATE_ACTIVATED;
+    g_autofree char *label = g_strdup_printf("VPN %s%s", nm_connection_get_id(c), ac && !up ? "  (connecting…)" : "");
+    menu_add(label, M_CHECK | (ac ? M_CHECKED : 0), vpn_cb, g_strdup(nm_connection_get_uuid(c)), g_free);
+    n++;
+  }
+  if (n)
+    menu_add(NULL, M_SEPARATOR, NULL, NULL, NULL);
+}
+
 static void build_menu(void) {
   if (menu)
     g_ptr_array_unref(menu);
@@ -258,6 +294,7 @@ static void build_menu(void) {
   if (net_running()) {
     wifi_section();
     wired_section();
+    vpn_section();
   } else {
     menu_add("NetworkManager is not running", M_DISABLED, NULL, NULL, NULL);
     menu_add(NULL, M_SEPARATOR, NULL, NULL, NULL);
