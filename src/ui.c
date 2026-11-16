@@ -185,44 +185,25 @@ static void box(int y, int x, int h, int w, uint32_t fg, uint32_t back, const ch
   }
 }
 
-/* Bar graph of the last w of n values, h rows high with 8 levels per cell,
- * scaled to max. Negative values are gaps (lost ping): a red × at the
- * bottom. Newest value on the right. */
-static void graph(int y, int x, int h, int w, const double *v, int n, double max, uint32_t col) {
-  static const char *blocks[] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
-  for (int i = 0; i < w; i++) {
-    int idx = n - w + i;
-    if (idx < 0)
-      continue;
-    if (v[idx] < 0) {
-      put(y + h - 1, x + i, 1, C_RED, "×");
-      continue;
-    }
-    int level = max > 0 ? (int)(v[idx] / max * h * 8 + 0.5) : 0;
-    if (v[idx] > 0 && level == 0)
-      level = 1; /* something, however little */
-    for (int r = 0; r < h; r++) {
-      int fill = CLAMP(level - (h - 1 - r) * 8, 0, 8);
-      if (fill)
-        put(y + r, x + i, 1, col, blocks[fill]);
-    }
-  }
-}
-
 /* Braille graph like bluetooth-manager's sparkline: two samples per cell,
  * 4 dot rows per cell filled from the bottom, h cells high. Shows the last
- * 2*w of n values (newest right); zero leaves the cell empty. */
-static void braille_graph(int y, int x, int h, int w, const double *v, int n, double max, uint32_t col) {
+ * 2*w of n values (newest right); zero leaves the cell empty. A negative
+ * value (lost ping) is a full column and turns its cell lost_col. */
+static void braille_graph(int y, int x, int h, int w, const double *v, int n, double max, uint32_t col,
+                          uint32_t lost_col) {
   static const unsigned left[] = {0, 0x40, 0x44, 0x46, 0x47};  /* dots 7,3,2,1 */
   static const unsigned right[] = {0, 0x80, 0xa0, 0xb0, 0xb8}; /* dots 8,6,5,4 */
   int first = n - 2 * w; /* sample shown in the left half of cell 0 */
   for (int cx = 0; cx < w; cx++) {
     int lv[2] = {0, 0};
+    gboolean lost = FALSE;
     for (int k = 0; k < 2; k++) {
       int i = first + 2 * cx + k;
-      if (i < 0 || i >= n || v[i] <= 0)
+      if (i < 0 || i >= n || v[i] == 0)
         continue;
-      lv[k] = MAX(1, (int)(v[i] / max * h * 4 + 0.5)); /* something, however little */
+      if (v[i] < 0)
+        lost = TRUE;
+      lv[k] = v[i] < 0 ? h * 4 : MAX(1, (int)(v[i] / max * h * 4 + 0.5)); /* something, however little */
     }
     for (int r = 0; r < h; r++) {
       int base = (h - 1 - r) * 4; /* dot levels below this row */
@@ -231,7 +212,7 @@ static void braille_graph(int y, int x, int h, int w, const double *v, int n, do
         continue;
       char buf[8];
       buf[g_unichar_to_utf8(0x2800 + bits, buf)] = 0;
-      put(y + r, x + cx, 1, col, buf);
+      put(y + r, x + cx, 1, lost ? lost_col : col, buf);
     }
   }
 }
@@ -564,7 +545,7 @@ static void draw_traffic_row(int y, int x, int w, NMDevice *d, gboolean sel) {
   for (int i = 0; i < TRAFFIC_SAMPLES; i++)
     both[i] = t->rx[i] + t->tx[i];
   braille_graph(y, x + w - SPARK_W - 1, 1, SPARK_W, both, TRAFFIC_SAMPLES,
-                series_max(both, TRAFFIC_SAMPLES, 2 * SPARK_W, 1024), C_TEAL);
+                series_max(both, TRAFFIC_SAMPLES, 2 * SPARK_W, 1024), C_TEAL, C_TEAL);
 }
 
 static void draw_lan_row(int y, int x, int w, LanHost *h, gboolean sel) {
@@ -962,7 +943,7 @@ static void traffic_graph(Cursor *c, const char *title, const double *ring, int 
   double max = series_max(ring, TRAFFIC_SAMPLES, 2 * w, 1024);
   g_autofree char *scale = traffic_rate(max);
   put(c->y, c->x + 1 + w - text_w(scale), text_w(scale), C_DIM, scale); /* top of the scale */
-  braille_graph(c->y, c->x + 1, h, w, ring, n ? TRAFFIC_SAMPLES : 0, max, col);
+  braille_graph(c->y, c->x + 1, h, w, ring, n ? TRAFFIC_SAMPLES : 0, max, col, col);
   c->y += h;
 }
 
@@ -983,7 +964,7 @@ static void traffic_details(Cursor *c, NMDevice *d) {
   traffic_graph(c, "↑ Upload", t->tx, t->n, t->tx_peak, t->tx_session, t->tx_total, C_BLUE);
 }
 
-/* ping: one bar per reply, red × for a lost packet */
+/* ping: braille, two replies per cell; a lost packet is a full red column */
 static void ping_graph(Cursor *c, const DiagRun *r) {
   GArray *v = r->values;
   if (!v || !v->len)
@@ -1009,12 +990,13 @@ static void ping_graph(Cursor *c, const DiagRun *r) {
     else
       putf(c->y++, c->x + 1, c->w - 1, C_RED, "%d lost of %u", lost, v->len);
   }
-  int h = MIN(5, c->bottom - c->y - 1);
+  int h = MIN(4, c->bottom - c->y - 1);
   if (h <= 0)
     return;
   g_autofree char *top = g_strdup_printf("%.0f ms", max);
   put(c->y, c->x + 1, 8, C_DIM, top);
-  graph(c->y, c->x + 9, h, MIN(c->w - 10, (int)v->len), (double *)v->data, v->len, max, C_TEAL);
+  int w = MIN(c->w - 10, ((int)v->len + 1) / 2); /* two replies per cell */
+  braille_graph(c->y, c->x + 9, h, w, (double *)v->data, v->len, max > 0 ? max : 1, C_TEAL, C_RED);
   c->y += h;
 }
 
