@@ -4,7 +4,7 @@
 #include "nm.h"
 #include "qr.h"
 
-enum { V_DEVICES, V_WIFI, V_CONNECTIONS, V_DIAG, V_COUNT }; /* views */
+enum { V_DEVICES, V_WIFI, V_CONNECTIONS, V_TRAFFIC, V_DIAG, V_COUNT }; /* views */
 
 typedef void (*MenuCb)(int idx, gpointer ud);            /* idx -1: cancelled */
 typedef void (*PromptCb)(const char *text, gpointer ud); /* NULL: cancelled */

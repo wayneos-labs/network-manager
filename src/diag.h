@@ -2,7 +2,7 @@
 #include <glib.h>
 
 /* network diagnostics, each run asynchronously with its output collected */
-typedef enum { D_PING, D_MTR, D_DNS, D_PORT, D_PUBIP, D_COUNT } DiagTool;
+typedef enum { D_PING, D_MTR, D_DNS, D_PORT, D_CONN, D_PUBIP, D_COUNT } DiagTool;
 typedef enum { DS_IDLE, DS_RUNNING, DS_OK, DS_FAIL } DiagState;
 
 typedef struct {
@@ -12,6 +12,7 @@ typedef struct {
   char *target;
   GString *out;
   char *summary;          /* one line for the list */
+  GArray *values;         /* ping: reply times in ms (double), -1 = lost */
   DiagState state;
 } DiagRun;
 

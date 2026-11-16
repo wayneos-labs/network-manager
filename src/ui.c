@@ -5,6 +5,7 @@
 #include "diag.h"
 #include "nm.h"
 #include "qr.h"
+#include "traffic.h"
 #include "wg.h"
 #include "wifi.h"
 #include <stdarg.h>
@@ -24,12 +25,13 @@
 #define C_YELLOW 0xf9e2af
 #define C_RED    0xf38ba8
 #define C_MAUVE  0xcba6f7
+#define C_TEAL   0x94e2d5
 #define C_HOVER  0x3a3c50
 
 static struct notcurses *nc;
 static struct ncplane *P;
 
-static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi", "Connections", "Diagnostics"};
+static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi", "Connections", "Traffic", "Diagnostics"};
 static int view;
 /* per view: selected item's key (interface / SSID), follows it across list changes */
 static char *sel_key[V_COUNT];
@@ -181,6 +183,37 @@ static void box(int y, int x, int h, int w, uint32_t fg, uint32_t back, const ch
   }
 }
 
+/* Bar graph of the last w of n values, h rows high with 8 levels per cell,
+ * scaled to max. Negative values are gaps (lost ping): a red × at the
+ * bottom. Newest value on the right. */
+static void graph(int y, int x, int h, int w, const double *v, int n, double max, uint32_t col) {
+  static const char *blocks[] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+  for (int i = 0; i < w; i++) {
+    int idx = n - w + i;
+    if (idx < 0)
+      continue;
+    if (v[idx] < 0) {
+      put(y + h - 1, x + i, 1, C_RED, "×");
+      continue;
+    }
+    int level = max > 0 ? (int)(v[idx] / max * h * 8 + 0.5) : 0;
+    if (v[idx] > 0 && level == 0)
+      level = 1; /* something, however little */
+    for (int r = 0; r < h; r++) {
+      int fill = CLAMP(level - (h - 1 - r) * 8, 0, 8);
+      if (fill)
+        put(y + r, x + i, 1, col, blocks[fill]);
+    }
+  }
+}
+
+static double series_max(const double *v, int n, int last, double floor) {
+  double m = floor;
+  for (int i = MAX(0, n - last); i < n; i++)
+    m = MAX(m, v[i]);
+  return m;
+}
+
 /* ---------- lists ---------- */
 
 static const char *conn_id(NMDevice *d) {
@@ -275,7 +308,7 @@ static const char *item_key(gpointer item) {
     return nm_connection_get_uuid(item);
   if (view == V_DIAG)
     return ((DiagRun *)item)->name;
-  return view == V_WIFI ? ((NetAp *)item)->ssid : nm_device_get_iface(item);
+  return view == V_WIFI ? ((NetAp *)item)->ssid : nm_device_get_iface(item); /* Devices, Traffic */
 }
 
 static void select_idx(GPtrArray *list, int idx) {
@@ -437,6 +470,40 @@ static void draw_conn_row(int y, int x, int w, NMConnection *c, gboolean sel) {
   }
 }
 
+#define SPARK_W 12
+
+/* the kernel's name for traffic: differs from the NM one for ppp, some VPNs */
+static const char *traffic_iface(NMDevice *d) {
+  return nm_device_get_ip_iface(d) ? nm_device_get_ip_iface(d) : nm_device_get_iface(d);
+}
+
+static void draw_traffic_row(int y, int x, int w, NMDevice *d, gboolean sel) {
+  row_start(y, x, w, nm_device_get_iface(d), sel);
+  const Traffic *t = traffic_get(traffic_iface(d));
+  gboolean up = nm_device_get_state(d) == NM_DEVICE_STATE_ACTIVATED;
+  if (up)
+    put(y, x + 2, 1, C_GREEN, "●");
+  int right = MIN(w * 2 / 3, 2 * 12 + 4 + SPARK_W + 1);
+  int nw = w - 4 - right - 1;
+  bold(up);
+  int n = put(y, x + 4, nw, C_TEXT, nm_device_get_iface(d));
+  bold(FALSE);
+  putf(y, x + 4 + n, nw - n, C_DIM, " · %s", nm_device_get_type_description(d));
+  if (!t || !t->n)
+    return;
+  int rx = x + w - right;
+  double down = t->rx[TRAFFIC_SAMPLES - 1], upr = t->tx[TRAFFIC_SAMPLES - 1];
+  g_autofree char *ds = traffic_rate(down), *us = traffic_rate(upr);
+  putf(y, rx, 13, down > 0 ? C_GREEN : C_DIM, "↓ %s", ds);
+  putf(y, rx + 13, 13, upr > 0 ? C_BLUE : C_DIM, "↑ %s", us);
+  /* one-row sparkline of download + upload, scaled to its own window */
+  double both[TRAFFIC_SAMPLES];
+  for (int i = 0; i < TRAFFIC_SAMPLES; i++)
+    both[i] = t->rx[i] + t->tx[i];
+  graph(y, x + w - SPARK_W - 1, 1, SPARK_W, both, TRAFFIC_SAMPLES, series_max(both, TRAFFIC_SAMPLES, SPARK_W, 1024),
+        C_TEAL);
+}
+
 static uint32_t diag_color(const DiagRun *r) {
   return r->state == DS_RUNNING ? C_YELLOW : r->state == DS_OK ? C_GREEN : r->state == DS_FAIL ? C_RED : C_DIM;
 }
@@ -505,7 +572,12 @@ static void draw_list(int y, int x, int h, int w) {
   gboolean wifi = view == V_WIFI;
   put(y + 1, x + 2, w - 4, C_DIM, wifi ? "   Network" : view == V_CONNECTIONS ? "   Name"
                                    : view == V_DIAG ? "   Tool" : "   Interface");
-  put(y + 1, x + w - 1 - MIN((w - 2) / 2, wifi ? SIGNAL_W : STATE_W), STATE_W, C_DIM, wifi ? "Signal" : "State");
+  if (view == V_TRAFFIC) {
+    int right = MIN((w - 2) * 2 / 3, 2 * 12 + 4 + SPARK_W + 1);
+    put(y + 1, x + w - 1 - right, right, C_DIM, "Download     Upload       Last 12 s");
+  }
+  if (view != V_TRAFFIC)
+    put(y + 1, x + w - 1 - MIN((w - 2) / 2, wifi ? SIGNAL_W : STATE_W), STATE_W, C_DIM, wifi ? "Signal" : "State");
 
   if (!n) {
     const char *msg = empty_msg();
@@ -526,6 +598,8 @@ static void draw_list(int y, int x, int h, int w) {
       draw_conn_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
     else if (view == V_DIAG)
       draw_diag_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
+    else if (view == V_TRAFFIC)
+      draw_traffic_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
     else
       draw_dev_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
   }
@@ -784,6 +858,78 @@ static void conn_details(Cursor *c, NMRemoteConnection *rc) {
   ip_setting_rows(c, nm_connection_get_setting_ip6_config(con), "IPv6");
 }
 
+static void traffic_graph(Cursor *c, const char *title, const double *ring, int n, double peak, guint64 session,
+                          guint64 total, uint32_t col) {
+  section(c, title);
+  if (!row_ok(c))
+    return;
+  g_autofree char *now = traffic_rate(ring[TRAFFIC_SAMPLES - 1]), *pk = traffic_rate(peak);
+  g_autofree char *ses = g_format_size_full(session, G_FORMAT_SIZE_IEC_UNITS);
+  g_autofree char *tot = g_format_size_full(total, G_FORMAT_SIZE_IEC_UNITS);
+  putf(c->y++, c->x + 1, c->w - 1, C_SUB, "now %s · peak %s · session %s · since up %s", now, pk, ses, tot);
+  int h = MIN(4, c->bottom - c->y);
+  if (h <= 0)
+    return;
+  int w = MIN(c->w - 1, TRAFFIC_SAMPLES);
+  double max = series_max(ring, TRAFFIC_SAMPLES, w, 1024);
+  g_autofree char *scale = traffic_rate(max);
+  put(c->y, c->x + 1 + w - text_w(scale), text_w(scale), C_DIM, scale); /* top of the scale */
+  graph(c->y, c->x + 1, h, w, ring, n ? TRAFFIC_SAMPLES : 0, max, col);
+  c->y += h;
+}
+
+static void traffic_details(Cursor *c, NMDevice *d) {
+  bold(TRUE);
+  put(c->y++, c->x, c->w, C_TEXT, nm_device_get_iface(d));
+  bold(FALSE);
+  kv(c, "State", state_color(d), net_dev_state(d));
+  kv(c, "Connection", C_TEXT, conn_id(d));
+  const Traffic *t = traffic_get(traffic_iface(d));
+  if (!t) {
+    kv(c, "Traffic", C_DIM, "no counters for this interface");
+    return;
+  }
+  g_autofree char *win = g_strdup_printf("graph: last %d s, newest right", MIN(c->w - 1, TRAFFIC_SAMPLES));
+  kv(c, "", C_DIM, win);
+  traffic_graph(c, "↓ Download", t->rx, t->n, t->rx_peak, t->rx_session, t->rx_total, C_GREEN);
+  traffic_graph(c, "↑ Upload", t->tx, t->n, t->tx_peak, t->tx_session, t->tx_total, C_BLUE);
+}
+
+/* ping: one bar per reply, red × for a lost packet */
+static void ping_graph(Cursor *c, const DiagRun *r) {
+  GArray *v = r->values;
+  if (!v || !v->len)
+    return;
+  double min = 1e9, max = 0, sum = 0;
+  int ok = 0, lost = 0;
+  for (guint i = 0; i < v->len; i++) {
+    double x = g_array_index(v, double, i);
+    if (x < 0) {
+      lost++;
+      continue;
+    }
+    min = MIN(min, x);
+    max = MAX(max, x);
+    sum += x;
+    ok++;
+  }
+  section(c, "Latency");
+  if (row_ok(c)) {
+    if (ok)
+      putf(c->y++, c->x + 1, c->w - 1, C_SUB, "min %.1f · avg %.1f · max %.1f ms · %d lost of %u", min, sum / ok, max,
+           lost, v->len);
+    else
+      putf(c->y++, c->x + 1, c->w - 1, C_RED, "%d lost of %u", lost, v->len);
+  }
+  int h = MIN(5, c->bottom - c->y - 1);
+  if (h <= 0)
+    return;
+  g_autofree char *top = g_strdup_printf("%.0f ms", max);
+  put(c->y, c->x + 1, 8, C_DIM, top);
+  graph(c->y, c->x + 9, h, MIN(c->w - 10, (int)v->len), (double *)v->data, v->len, max, C_TEAL);
+  c->y += h;
+}
+
 /* output tail that fits; long lines are cut, not wrapped (mtr's table) */
 static void diag_details(Cursor *c, const DiagRun *r) {
   bold(TRUE);
@@ -798,6 +944,7 @@ static void diag_details(Cursor *c, const DiagRun *r) {
     kv(c, "Keys", C_DIM, r->prompt ? "⏎ choose a target and run" : "⏎ run");
     return;
   }
+  ping_graph(c, r);
   section(c, "Output");
   g_auto(GStrv) lines = g_strsplit(r->out ? r->out->str : "", "\n", -1);
   int n = g_strv_length(lines);
@@ -812,7 +959,7 @@ static void draw_details(int y, int x, int h, int w) {
   bg(C_BG);
   box(y, x, h, w, C_BORDER, C_BG, " Details ", C_BLUE);
   const char *key = ui_selected_key();
-  NMDevice *d = view == V_DEVICES ? net_device(key) : NULL;
+  NMDevice *d = view == V_DEVICES || view == V_TRAFFIC ? net_device(key) : NULL;
   g_autoptr(NetAp) a = view == V_WIFI ? wifi_find(key) : NULL;
   NMRemoteConnection *rc = view == V_CONNECTIONS ? conn_find(key) : NULL;
   const DiagRun *dr = NULL;
@@ -821,7 +968,9 @@ static void draw_details(int y, int x, int h, int w) {
       dr = diag_get(t);
   Cursor c = {.y = y + 1, .x = x + 2, .w = w - 4, .bottom = y + h - 1};
   bg(C_BG);
-  if (d)
+  if (d && view == V_TRAFFIC)
+    traffic_details(&c, d);
+  else if (d)
     dev_details(&c, d);
   else if (a)
     ap_details(&c, a);
@@ -866,7 +1015,11 @@ static void draw_header(int cols) {
   } else {
     NMState s = nm_client_get_state(cl);
     col = s == NM_STATE_CONNECTED_GLOBAL ? C_GREEN : s >= NM_STATE_CONNECTING ? C_YELLOW : C_RED;
-    status = g_strdup_printf("● %s · Wi-Fi %s   ", net_nm_state(s), wifi_enabled() ? "on" : "off");
+    gboolean portal = nm_client_get_connectivity(cl) == NM_CONNECTIVITY_PORTAL;
+    if (portal)
+      col = C_YELLOW;
+    status = g_strdup_printf("● %s%s · Wi-Fi %s   ", net_nm_state(s), portal ? " · captive portal" : "",
+                             wifi_enabled() ? "on" : "off");
   }
   int sw = text_w(status), rw = text_w(clock);
   if (x + sw + rw < cols)
@@ -920,6 +1073,11 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"S", "share (QR)", 'S'},     {NULL, NULL, 0}},
     {{"h", "hidden", 'h'},         {"H", "hotspot", 'H'}},
     {{"w", "Wi-Fi on/off", 'w'},   {"⇥", "view", NCKEY_TAB}},
+    {{"/", "search", '/'},         {"o", "settings", 'o'}},
+    {{"?", "help", '?'},           {"q", "quit", 'q'}},
+  },
+  [V_TRAFFIC] = {
+    {{"↑↓", "select", 0},          {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },

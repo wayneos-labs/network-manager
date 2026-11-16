@@ -205,6 +205,22 @@ static void running_cb(GObject *o, GParamSpec *p, gpointer ud) {
   app_dirty();
 }
 
+/* NetworkManager re-checks connectivity on its own; tell when a portal shows up */
+static void connectivity_cb(GObject *o, GParamSpec *p, gpointer ud) {
+  (void)o; (void)p; (void)ud;
+  static NMConnectivityState last = NM_CONNECTIVITY_UNKNOWN;
+  NMConnectivityState c = nm_client_get_connectivity(client);
+  if (c == last)
+    return;
+  if (c == NM_CONNECTIVITY_PORTAL)
+    app_log(LOG_WARN, "Captive portal detected — log in via a browser (Diagnostics: Connectivity)");
+  else if (last == NM_CONNECTIVITY_PORTAL && c == NM_CONNECTIVITY_FULL)
+    app_log(LOG_OK, "Captive portal passed — full internet access");
+  else if (c == NM_CONNECTIVITY_LIMITED)
+    app_log(LOG_WARN, "Limited connectivity — no internet");
+  last = c;
+}
+
 static void client_ready(GObject *src, GAsyncResult *res, gpointer ud) {
   (void)src; (void)ud;
   g_autoptr(GError) err = NULL;
@@ -217,6 +233,7 @@ static void client_ready(GObject *src, GAsyncResult *res, gpointer ud) {
   g_signal_connect(client, "device-removed", G_CALLBACK(dev_removed), NULL);
   g_signal_connect(client, "notify", G_CALLBACK(changed), NULL);
   g_signal_connect(client, "notify::" NM_CLIENT_NM_RUNNING, G_CALLBACK(running_cb), NULL);
+  g_signal_connect(client, "notify::" NM_CLIENT_CONNECTIVITY, G_CALLBACK(connectivity_cb), NULL);
   const GPtrArray *devs = nm_client_get_devices(client);
   for (guint i = 0; i < devs->len; i++)
     watch(devs->pdata[i]);

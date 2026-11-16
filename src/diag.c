@@ -1,5 +1,6 @@
 #include "diag.h"
 #include "app.h"
+#include "nm.h"
 #include <gio/gio.h>
 #include <string.h>
 
@@ -12,10 +13,11 @@ typedef struct {
 } Run;
 
 static Run runs[D_COUNT] = {
-  [D_PING] = {.pub = {"Ping", "Host or address to ping (5 packets):", "1.1.1.1"}},
+  [D_PING] = {.pub = {"Ping", "Host or address to ping (30 packets, every 0.5 s):", "1.1.1.1"}},
   [D_MTR] = {.pub = {"Traceroute (mtr)", "Host or address to trace (5 rounds per hop):", "1.1.1.1"}},
   [D_DNS] = {.pub = {"DNS lookup", "Name to resolve (A/AAAA, MX, NS, TXT) or an address (reverse):", "example.com"}},
   [D_PORT] = {.pub = {"Port check", "host:port to connect to (TCP), e.g. example.com:443:", "example.com:443"}},
+  [D_CONN] = {.pub = {"Connectivity / captive portal", NULL, NULL}},
   [D_PUBIP] = {.pub = {"Public IP", NULL, NULL}},
 };
 
@@ -98,6 +100,12 @@ static void line_cb(GObject *src, GAsyncResult *res, gpointer ud) {
     return;
   }
   out(r, "%s", line);
+  if (r == &runs[D_PING]) { /* graph points: a reply time, or a loss (needs -O) */
+    g_autofree char *ms = match1(line, "time=([\\d.]+) ms");
+    double v = ms ? g_ascii_strtod(ms, NULL) : strstr(line, "no answer yet") ? -1 : -2;
+    if (v > -2)
+      g_array_append_val(r->pub.values, v);
+  }
   read_line(in, r);
 }
 
@@ -238,6 +246,60 @@ static void port(Run *r) {
   g_socket_client_connect_to_host_async(c, r->pub.target, 0, r->cancel, connected_cb, r);
 }
 
+/* ---------- connectivity (NetworkManager's check: detects captive portals) ---------- */
+
+static void conn_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  Run *r = ud;
+  g_autoptr(GError) err = NULL;
+  NMConnectivityState c = nm_client_check_connectivity_finish(NM_CLIENT(src), res, &err);
+  if (cancelled(err))
+    return;
+  if (err) {
+    out(r, "%s", err->message);
+    finish(r, DS_FAIL, "check failed");
+    return;
+  }
+  const char *uri = nm_client_connectivity_check_get_uri(NM_CLIENT(src));
+  switch (c) {
+  case NM_CONNECTIVITY_FULL:
+    out(r, "Full internet access (%.0f ms).", ms_since(r));
+    finish(r, DS_OK, "online");
+    break;
+  case NM_CONNECTIVITY_PORTAL:
+    out(r, "A captive portal intercepts the connection (hotel, train or café login page).");
+    out(r, "Open %s in a browser to get the login page.", uri ? uri : "any http:// page");
+    finish(r, DS_FAIL, "captive portal — log in via a browser");
+    break;
+  case NM_CONNECTIVITY_LIMITED:
+    out(r, "Connected to a network, but the internet is not reachable.");
+    finish(r, DS_FAIL, "limited (no internet)");
+    break;
+  case NM_CONNECTIVITY_NONE:
+    out(r, "No network connection.");
+    finish(r, DS_FAIL, "no network");
+    break;
+  default:
+    out(r, "NetworkManager could not tell (check disabled or not answered).");
+    finish(r, DS_FAIL, "unknown");
+  }
+}
+
+static void connectivity(Run *r) {
+  NMClient *c = net_client();
+  if (!c || !net_running()) {
+    finish(r, DS_FAIL, "NetworkManager is not running");
+    return;
+  }
+  if (!nm_client_connectivity_check_get_available(c) || !nm_client_connectivity_check_get_enabled(c)) {
+    out(r, "NetworkManager's connectivity check is %s, so portals are not detected.",
+        nm_client_connectivity_check_get_available(c) ? "switched off" : "not configured");
+    finish(r, DS_FAIL, "check not available");
+    return;
+  }
+  out(r, "Asking NetworkManager to check %s…", nm_client_connectivity_check_get_uri(c));
+  nm_client_check_connectivity_async(c, r->cancel, conn_cb, r);
+}
+
 /* ---------- public IP (asks ipify.org and ipinfo.io) ---------- */
 
 typedef struct {
@@ -332,13 +394,17 @@ void diag_run(DiagTool t, const char *target) {
   if (!r->pub.out)
     r->pub.out = g_string_new(NULL);
   g_string_truncate(r->pub.out, 0);
+  if (!r->pub.values)
+    r->pub.values = g_array_new(FALSE, FALSE, sizeof(double));
+  g_array_set_size(r->pub.values, 0);
   g_clear_pointer(&r->pub.summary, g_free);
   r->pub.state = DS_RUNNING;
   r->started = g_get_monotonic_time();
   /* argv, not a shell: the target can't inject options past "--" */
   switch (t) {
   case D_PING: {
-    const char *argv[] = {"ping", "-c", "5", "-n", "-W", "2", "--", r->pub.target, NULL};
+    /* -O reports lost packets, so the graph can mark them */
+    const char *argv[] = {"ping", "-c", "30", "-i", "0.5", "-O", "-n", "-W", "2", "--", r->pub.target, NULL};
     spawn(r, argv);
     break;
   }
@@ -350,6 +416,7 @@ void diag_run(DiagTool t, const char *target) {
   }
   case D_DNS: dns(r); break;
   case D_PORT: port(r); break;
+  case D_CONN: connectivity(r); break;
   case D_PUBIP: pubip(r); break;
   default: break;
   }

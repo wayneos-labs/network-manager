@@ -5,6 +5,7 @@
 #include "diag.h"
 #include "nm.h"
 #include "qr.h"
+#include "traffic.h"
 #include "tray.h"
 #include "wg.h"
 #include "ui.h"
@@ -961,8 +962,9 @@ static void show_help(void) {
           "W  new WireGuard connection (generates the key pair, shows this side's public key)\n"
           "p  WireGuard peers: add, edit, remove (saved and applied right away)\n"
           "WireGuard handshakes need root: allow `/usr/bin/wg show` in sudoers (NOPASSWD), then enable in o\n"
-          "Diagnostics: ⏎ run (asks the target)  r  run again  x  stop — ping, mtr, DNS, port, public IP\n"
-          "w  Wi-Fi on/off    1-4  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
+          "Traffic: live download/upload per interface, last 2 min graph, session and since-up totals\n"
+          "Diagnostics: ⏎ run  r  again  x  stop — ping (latency graph), mtr, DNS, port, captive portal, public IP\n"
+          "w  Wi-Fi on/off    1-5  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
           "Mouse: click selects, right-click opens the menu. Header and footer are clickable.\n"
@@ -1099,7 +1101,7 @@ static void handle_key(const ncinput *ni) {
   case NCKEY_HOME: case 'g': ui_move(-100000); return;
   case NCKEY_END: case 'G': ui_move(100000); return;
   case NCKEY_TAB: set_view(ui_view() + (ncinput_shift_p(ni) ? -1 : 1)); return;
-  case '1': case '2': case '3': case '4': set_view(k - '1'); return;
+  case '1': case '2': case '3': case '4': case '5': set_view(k - '1'); return;
   case 'o': settings_menu(0); return;
   case 'w': wifi_set_enabled(!wifi_enabled()); return;
   case 's': wifi_scan(); return;
@@ -1327,6 +1329,7 @@ int main(int argc, char **argv) {
   app_log(LOG_INFO, "Network Manager started · press ? for help");
   net_init();
   agent_init();
+  traffic_start();
   /* tells a running tray that the terminal UI is open */
   guint ui_name = g_bus_own_name(G_BUS_TYPE_SESSION, APP_UI_NAME, G_BUS_NAME_OWNER_FLAGS_NONE,
                                  ui_bus, NULL, NULL, NULL, NULL);
