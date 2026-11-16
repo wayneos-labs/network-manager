@@ -447,14 +447,12 @@ static void secrets_cb(GObject *src, GAsyncResult *res, gpointer ud) {
   if (sec)
     g_variant_lookup(sec, NM_SETTING_WIRELESS_SECURITY_PSK, "&s", &psk);
   if (err)
-    app_log(LOG_WARN, "Reading hotspot password failed: %s", err->message);
+    app_log(LOG_WARN, "Reading the saved password failed: %s", err->message);
   r->cb(psk, r->ud);
   g_free(r);
 }
 
-void wifi_hotspot_password(WifiSecretCb cb, gpointer ud) {
-  NMActiveConnection *ac = wifi_hotspot_active();
-  NMRemoteConnection *rc = ac ? nm_active_connection_get_connection(ac) : hotspot_saved();
+void wifi_saved_password(NMRemoteConnection *rc, WifiSecretCb cb, gpointer ud) {
   if (!rc) {
     cb(NULL, ud);
     return;
@@ -463,4 +461,9 @@ void wifi_hotspot_password(WifiSecretCb cb, gpointer ud) {
   r->cb = cb;
   r->ud = ud;
   nm_remote_connection_get_secrets_async(rc, NM_SETTING_WIRELESS_SECURITY_SETTING_NAME, NULL, secrets_cb, r);
+}
+
+void wifi_hotspot_password(WifiSecretCb cb, gpointer ud) {
+  NMActiveConnection *ac = wifi_hotspot_active();
+  wifi_saved_password(ac ? nm_active_connection_get_connection(ac) : hotspot_saved(), cb, ud);
 }

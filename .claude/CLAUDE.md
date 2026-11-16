@@ -18,7 +18,7 @@ TUI network manager for Ubuntu covering all networking: devices, Wi-Fi, wired, V
 - C17, CMake (CLion project)
 - NetworkManager via **libnm** (`libnm-dev`, approved; async API on GLib main loop; `NMSecretAgentOld` subclass for secrets) — no `nmcli` output parsing; `nmcli connection import` only if libnm VPN-plugin import is impractical
 - UI: notcurses (`libnotcurses-dev`) · Event loop: GLib main loop · D-Bus: GIO GDBus
-- `libqrencode-dev` for Wi-Fi QR (approved, installed; not linked yet)
+- `libqrencode` for Wi-Fi QR codes (`qr.c`)
 - `--tray` background mode + `gnome-shell-extension/` (uuid `network-manager@wayneos-labs.github.io`), D-Bus iface `io.github.network_manager.Tray` — copy pattern from audio-manager `tray.c` / `gnome-shell-extension/extension.js` (IconName prop, Open, CloseUi, GetMenu `a(usu)`, ActivateMenu)
 
 ## Target system
@@ -37,10 +37,11 @@ Done:
 - `ui.c` views Devices · Wi-Fi (per-view selection by key: iface / SSID), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
 - `main.c` log, keys, item menu, Wi-Fi password prompt before new secured connects, settings, loop · `config.c` `[settings]` bools
 - `tray.c` `--tray`: icon `network-manager[-offline]-symbolic`, menu = Wi-Fi switch + networks (unsaved secured → NM asks an agent, i.e. GNOME Shell's dialog) + wired switches · `gnome-shell-extension/` left click open/raise/close, right click menu
+- `qr.c` `WIFI:T:…;S:…;P:…;H:true;;` text (escapes `\ ; , : "`) + libqrencode → `ui_info_qr` draws it with ▀ half blocks, real black/white; share = saved password via `wifi_saved_password` (get_secrets), open networks directly, hotspot via its menu
 - `data/` icons + `.desktop.in`; CMake installs binary, icons, extension, .desktop
 
 Planned:
-- `conn.c` connection editor/import/export · `wg.c` WireGuard · `vpn.c` plugin VPNs · enterprise Wi-Fi, QR (`qr.c`)
+- `conn.c` connection editor/import/export · `wg.c` WireGuard · `vpn.c` plugin VPNs · enterprise Wi-Fi
 - `diag.c` ping/mtr/dns/port/public IP · `traffic.c` `/sys/class/net/*/statistics` sampling · `lan.c` LAN scan
 - `smart.c` rules (shared by TUI + tray; pause in tray while TUI owns `…UI` name, like audio-manager)
 
@@ -52,6 +53,7 @@ Planned:
 - Running a second `--tray` opens the TUI in gnome-terminal (by design) — mind that when testing the tray.
 - Test the tray headless with `gdbus call --session --dest io.github.network_manager.Tray --object-path /io/github/network_manager/Tray --method io.github.network_manager.Tray.GetMenu`.
 - No `nm_device_get_ifindex` in libnm: identify devices by iface name.
+- QR check: write the `Qr` as PGM in a harness and decode with `python3 -I` + `cv2.QRCodeDetector` (installed).
 - Harness trick for static functions: `#include "…/src/wifi.c"` in a scratch file, stub `app_log`/`app_dirty`, check with `nm_connection_verify()`.
 - TUI can't run headless (`script`, no tmux): notcurses init blocks on terminal queries. Test the model with a scratch harness linking `nm.c`.
 - notcurses 3.0.7: lone Esc arrives as Alt+next key (see bluetooth-manager `main.c`).

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "agent.h"
 #include "nm.h"
+#include "qr.h"
 #include "tray.h"
 #include "ui.h"
 #include "wifi.h"
@@ -218,6 +219,62 @@ static void hidden_connect(void) {
   ui_prompt("Hidden network", "Network name (SSID):", "", FALSE, NULL, hidden_ssid_cb, NULL, NULL);
 }
 
+/* ---------- share as QR code ---------- */
+
+typedef struct {
+  char *ssid;
+  NetSec sec;
+  gboolean hidden;
+  char *title;
+} Share;
+
+static void share_free(Share *sh) {
+  g_free(sh->ssid);
+  g_free(sh->title);
+  g_free(sh);
+}
+
+static void share_show(const char *psk, gpointer ud) {
+  Share *sh = ud;
+  gboolean open = sh->sec == SEC_OPEN || sh->sec == SEC_OWE;
+  if (!open && !psk) {
+    app_log(LOG_WARN, "%s: no saved password to share", sh->ssid);
+    share_free(sh);
+    return;
+  }
+  g_autofree char *text = qr_wifi_text(sh->ssid, sh->sec, psk, sh->hidden);
+  Qr *qr = qr_encode(text);
+  g_autofree char *msg = g_strdup_printf("Network: %s\nPassword: %s\nScan with a phone camera to join.", sh->ssid,
+                                         open ? "(none)" : psk);
+  if (qr)
+    ui_info_qr(sh->title, msg, qr);
+  else
+    ui_info(sh->title, "The network name and password are too long for a QR code.", NULL);
+  share_free(sh);
+}
+
+static void share_ap(const NetAp *a) {
+  NetSec sec = wifi_sec(a->ap);
+  if (sec == SEC_EAP || sec == SEC_WEP) {
+    app_log(LOG_WARN, "%s: sharing %s networks is not supported", a->ssid, wifi_sec_str(a->ap));
+    return;
+  }
+  Share *sh = g_new0(Share, 1);
+  sh->ssid = g_strdup(a->ssid);
+  sh->sec = sec;
+  sh->title = g_strdup("Share Wi-Fi");
+  if (sec == SEC_OPEN || sec == SEC_OWE) {
+    share_show(NULL, sh);
+  } else if (!a->saved) {
+    app_log(LOG_INFO, "%s: connect once first — only saved passwords can be shared", a->ssid);
+    share_free(sh);
+  } else {
+    NMSettingWireless *w = nm_connection_get_setting_wireless(NM_CONNECTION(a->saved));
+    sh->hidden = w && nm_setting_wireless_get_hidden(w);
+    wifi_saved_password(a->saved, share_show, sh);
+  }
+}
+
 /* ---------- hotspot: name → password → start; or stop / show ---------- */
 
 /* 12 characters without look-alikes (0/O, 1/l/I) */
@@ -262,11 +319,15 @@ static void hotspot_ssid_cb(const char *text, gpointer ud) {
             hotspot_password_cb, g_strdup(text), g_free);
 }
 
-static void hotspot_show_cb(const char *psk, gpointer ud) {
-  (void)ud;
-  g_autofree char *ssid = wifi_hotspot_ssid();
-  g_autofree char *msg = g_strdup_printf("Network: %s\nPassword: %s", ssid ? ssid : "?", psk ? psk : "(not readable)");
-  ui_info("Hotspot", msg, NULL);
+static void hotspot_share(void) {
+  Share *sh = g_new0(Share, 1);
+  sh->ssid = wifi_hotspot_ssid();
+  sh->sec = SEC_PSK;
+  sh->title = g_strdup("Hotspot");
+  if (sh->ssid)
+    wifi_hotspot_password(share_show, sh);
+  else
+    share_free(sh);
 }
 
 enum { H_STOP, H_SHOW };
@@ -276,14 +337,14 @@ static void hotspot_menu_cb(int idx, gpointer ud) {
   if (idx == H_STOP)
     wifi_hotspot_stop();
   else if (idx == H_SHOW)
-    wifi_hotspot_password(hotspot_show_cb, NULL);
+    hotspot_share();
 }
 
 static void hotspot(void) {
   if (wifi_hotspot_active()) {
     g_autofree char *ssid = wifi_hotspot_ssid();
     g_autofree char *msg = g_strdup_printf("Hotspot “%s” is running.", ssid ? ssid : "?");
-    char *items[] = {"Stop hotspot", "Show name and password", NULL};
+    char *items[] = {"Stop hotspot", "Show name, password and QR code", NULL};
     ui_menu("Hotspot", msg, items, 0, NULL, hotspot_menu_cb, NULL, NULL);
     return;
   }
@@ -314,12 +375,12 @@ static void forget_ap(const NetAp *a) {
 
 /* ---------- item menu (device or network) ---------- */
 
-enum { A_CONNECT, A_DISCONNECT, A_FORGET };
+enum { A_CONNECT, A_DISCONNECT, A_FORGET, A_SHARE };
 
 typedef struct {
   int view;
   char *key; /* interface or SSID */
-  int acts[3];
+  int acts[4];
 } ActMenu;
 
 static void act_menu_free(ActMenu *m) {
@@ -348,6 +409,7 @@ static void act_menu_cb(int idx, gpointer ud) {
   case A_CONNECT: connect_ap(a); break;
   case A_DISCONNECT: wifi_disconnect(a); break;
   case A_FORGET: forget_ap(a); break;
+  case A_SHARE: share_ap(a); break;
   }
 }
 
@@ -355,7 +417,7 @@ static void item_menu(const char *key) {
   ActMenu *m = g_new0(ActMenu, 1);
   m->view = ui_view();
   m->key = g_strdup(key);
-  char *items[4] = {NULL};
+  char *items[5] = {NULL};
   int n = 0;
   const char *text = NULL;
   g_autoptr(NetAp) a = NULL;
@@ -383,6 +445,10 @@ static void item_menu(const char *key) {
     if (a->saved) {
       items[n] = "Forget…";
       m->acts[n++] = A_FORGET;
+    }
+    if (a->saved || wifi_sec(a->ap) == SEC_OPEN || wifi_sec(a->ap) == SEC_OWE) {
+      items[n] = "Share (QR code)";
+      m->acts[n++] = A_SHARE;
     }
   }
   if (!n) {
@@ -427,6 +493,7 @@ static void show_help(void) {
           "⏎/␣  menu    c  connect    d  disconnect    (selected device or network)\n"
           "Wi-Fi view: s  scan    f  forget a saved network    new secured networks ask for\n"
           "the password; NetworkManager's later requests (wrong password) ask here too\n"
+          "S  share the selected network as a QR code (saved or open networks)\n"
           "h  connect to a hidden network    H  hotspot: start (name, password) · stop / show\n"
           "w  Wi-Fi on/off    1-2  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
@@ -497,6 +564,7 @@ static void handle_key(const ncinput *ni) {
       app_log(LOG_INFO, "Not connected to %s", a->ssid);
     break;
   case 'f': forget_ap(a); break;
+  case 'S': share_ap(a); break;
   }
 }
 

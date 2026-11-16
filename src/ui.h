@@ -2,6 +2,7 @@
 #include <notcurses/notcurses.h>
 #include <glib.h>
 #include "nm.h"
+#include "qr.h"
 
 enum { V_DEVICES, V_WIFI, V_COUNT }; /* views */
 
@@ -35,6 +36,7 @@ void ui_prompt(const char *title, const char *text, const char *initial, gboolea
 void ui_secret(const char *title, const char *text, const char *tag, PromptCb cb, gpointer ud,
                GDestroyNotify free_ud);
 void ui_info(const char *title, const char *text, const char *tag);
+void ui_info_qr(const char *title, const char *text, Qr *qr); /* takes qr */
 void ui_close_tag(const char *tag); /* runs the callback as cancelled */
 gboolean ui_modal_active(void);
 void ui_modal_input(const ncinput *ni);

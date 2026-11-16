@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET gio-2.0 notcurses-core libnm)
+pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET gio-2.0 notcurses-core libnm libqrencode)
 
 add_executable(network-manager
   src/main.c
@@ -17,6 +17,7 @@ add_executable(network-manager
   src/wifi.c
   src/agent.c
   src/tray.c
+  src/qr.c
   src/config.c)
 target_link_libraries(network-manager PRIVATE PkgConfig::DEPS)
 target_compile_options(network-manager PRIVATE -Wall -Wextra)

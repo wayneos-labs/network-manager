@@ -34,12 +34,16 @@ void wifi_connect(const NetAp *a, const char *password);
 void wifi_disconnect(const NetAp *a);
 void wifi_forget(const char *ssid);
 
+typedef void (*WifiSecretCb)(const char *psk, gpointer ud); /* psk NULL if unknown */
+/* Wi-Fi password stored in a saved connection (NetworkManager lets the
+ * session user read it, like nmcli --show-secrets) */
+void wifi_saved_password(NMRemoteConnection *rc, WifiSecretCb cb, gpointer ud);
+
 /* hidden network: no scan result, so the security must be given */
 void wifi_connect_hidden(const char *ssid, NetSec sec, const char *password);
 
 /* hotspot: WPA2 access point sharing this machine's connection, saved as
  * connection "Hotspot" (reused by GNOME Settings and nmcli as well) */
-typedef void (*WifiSecretCb)(const char *psk, gpointer ud); /* psk NULL if unknown */
 gboolean wifi_can_hotspot(void);            /* a usable device supports AP mode */
 NMActiveConnection *wifi_hotspot_active(void); /* NULL if off */
 char *wifi_hotspot_ssid(void);              /* running or saved hotspot's SSID, or NULL */

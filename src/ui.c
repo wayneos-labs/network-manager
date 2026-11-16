@@ -2,6 +2,7 @@
 #include "app.h"
 #include "config.h"
 #include "nm.h"
+#include "qr.h"
 #include "wifi.h"
 #include <stdarg.h>
 #include <string.h>
@@ -46,6 +47,7 @@ typedef struct {
   PromptCb pcb;
   gpointer ud;
   GDestroyNotify free_ud;
+  Qr *qr; /* info modals: QR code below the text */
 } Modal;
 
 static GPtrArray *modals;
@@ -658,7 +660,7 @@ static void draw_log(int y, int x, int h, int w) {
 }
 
 #define FOOTER_ROWS 2
-#define FOOTER_COLS 7
+#define FOOTER_COLS 8
 
 typedef struct {
   const char *key, *label;
@@ -678,6 +680,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "connect", 'c'},        {"d", "disconnect", 'd'}},
     {{"s", "scan", 's'},           {"f", "forget", 'f'}},
+    {{"S", "share (QR)", 'S'},     {NULL, NULL, 0}},
     {{"h", "hidden", 'h'},         {"H", "hotspot", 'H'}},
     {{"w", "Wi-Fi on/off", 'w'},   {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
@@ -754,11 +757,20 @@ static void draw_modal(Modal *m, int rows, int cols) {
   g_auto(GStrv) paras = g_strsplit(m->text ? m->text : "", "\n", -1);
   for (char **p = paras; *p; p++)
     w = MAX(w, MIN(72, text_w(*p) + 6));
+  /* QR: two modules per cell vertically (▀), one per column */
+  int qr_rows = m->qr ? (m->qr->size + 1) / 2 : 0;
+  if (m->qr)
+    w = MAX(w, m->qr->size + 6);
+  gboolean qr_fits = !m->qr || w <= cols - 4;
   w = MIN(w, cols - 4);
   g_autoptr(GPtrArray) lines = wrap(m->text, w - 6);
   int items = m->items ? (int)m->items->len : 0;
   int h = 2 + 1 + lines->len + (lines->len && (items || m->kind == M_PROMPT) ? 1 : 0) + items +
           (m->kind == M_PROMPT ? 2 : 0) + 2;
+  if (m->qr && qr_fits && h + qr_rows + 1 > rows - 2)
+    qr_fits = FALSE;
+  if (m->qr)
+    h += qr_fits ? qr_rows + 1 : 2;
   h = MIN(h, rows - 2);
   int y = (rows - h) / 2, x = (cols - w) / 2;
 
@@ -772,6 +784,24 @@ static void draw_modal(Modal *m, int rows, int cols) {
     put(yy++, x + 3, w - 6, C_TEXT, lines->pdata[i]);
   if (lines->len && (items || m->kind == M_PROMPT))
     yy++;
+  if (m->qr && !qr_fits) {
+    g_autofree char *need = g_strdup_printf("Enlarge the terminal to show the QR code (needs %d×%d).",
+                                            m->qr->size + 10, qr_rows + lines->len + 9);
+    put(++yy, x + 3, w - 6, C_YELLOW, need);
+  } else if (m->qr) {
+    yy++;
+    int qx = x + (w - m->qr->size) / 2, n = m->qr->size;
+    for (int r = 0; r < qr_rows; r++, yy++)
+      for (int c = 0; c < n; c++) {
+        gboolean top = m->qr->dark[2 * r * n + c];
+        gboolean bottom = 2 * r + 1 < n && m->qr->dark[(2 * r + 1) * n + c];
+        /* real black on white, not theme colors: cameras need the contrast */
+        ncplane_set_fg_rgb(P, top ? 0x000000 : 0xffffff);
+        ncplane_set_bg_rgb(P, bottom ? 0x000000 : 0xffffff);
+        ncplane_putstr_yx(P, yy, qx + c, "▀");
+      }
+    bg(C_SURF);
+  }
 
   int first = 0, room = y + h - 2 - yy;
   if (items > room)
@@ -833,6 +863,7 @@ static void modal_free(Modal *m) {
     g_ptr_array_unref(m->items);
   if (m->input)
     g_string_free(m->input, TRUE);
+  qr_free(m->qr);
   g_free(m);
 }
 
@@ -879,6 +910,10 @@ void ui_secret(const char *title, const char *text, const char *tag, PromptCb cb
 
 void ui_info(const char *title, const char *text, const char *tag) {
   modal_new(M_INFO, title, text, tag);
+}
+
+void ui_info_qr(const char *title, const char *text, Qr *qr) {
+  modal_new(M_INFO, title, text, NULL)->qr = qr;
 }
 
 void ui_close_tag(const char *tag) {
