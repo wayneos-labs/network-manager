@@ -22,14 +22,15 @@ const char *wg_status(void); /* why per-peer data is missing, or NULL */
 const char *wg_ifname_owner(const char *ifname);
 
 /* new connection with a fresh key pair, autoconnect off; peer optional
- * (empty peer_key). Lists are comma separated. On success *pubkey is this
- * side's public key (for the peer's config) and the add runs async. */
+ * (empty peer_key). Lists are comma separated. FALSE = invalid input;
+ * else the keys are generated in a worker thread, the add runs async and
+ * done gets this side's public key (for the peer's config). Key failures
+ * are logged. */
 typedef struct {
   const char *ifname, *addresses, *peer_key, *endpoint, *allowed_ips;
 } WgNew;
-gboolean wg_create(const WgNew *n, char **pubkey, GError **err);
-char *wg_genkey(GError **err);
-char *wg_pubkey(const char *privkey, GError **err);
+typedef void (*WgCreated)(const char *ifname, const char *pubkey);
+gboolean wg_create(const WgNew *n, WgCreated done, GError **err);
 /* this side's public key, derived from the stored private key; NULL while
  * loading, "" if not readable */
 const char *wg_own_pubkey(NMRemoteConnection *rc);

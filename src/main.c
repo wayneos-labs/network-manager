@@ -1027,11 +1027,17 @@ static void wizard_free(WgWizard *z) {
 
 static void wizard_ask(WgWizard *z);
 
+static void wg_created(const char *ifname, const char *pub) {
+  app_log(LOG_INFO, "%s: public key %s", ifname, pub);
+  g_autofree char *msg = g_strdup_printf("Public key of this side (put it into the peer's config):\n\n%s\n\n"
+                                         "Autoconnect is off: select it and press c to connect.", pub);
+  ui_info("WireGuard created", msg, NULL);
+}
+
 static void wizard_finish(WgWizard *z) {
   WgNew n = {z->v[WG_IFNAME], z->v[WG_ADDR], z->v[WG_PEER], z->v[WG_ENDPOINT], z->v[WG_ALLOWED]};
-  g_autofree char *pub = NULL;
   g_autoptr(GError) err = NULL;
-  if (!wg_create(&n, &pub, &err)) {
+  if (!wg_create(&n, wg_created, &err)) {
     app_log(LOG_WARN, "%s", err->message);
     /* back to the step the error is about */
     z->step = g_str_has_prefix(err->message, "Invalid interface") ? WG_IFNAME
@@ -1041,10 +1047,6 @@ static void wizard_finish(WgWizard *z) {
     wizard_ask(z);
     return;
   }
-  app_log(LOG_INFO, "%s: public key %s", n.ifname, pub);
-  g_autofree char *msg = g_strdup_printf("Public key of this side (put it into the peer's config):\n\n%s\n\n"
-                                         "Autoconnect is off: select it and press c to connect.", pub);
-  ui_info("WireGuard created", msg, NULL);
   wizard_free(z);
 }
 

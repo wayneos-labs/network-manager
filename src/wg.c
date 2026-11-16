@@ -165,8 +165,29 @@ static char *wg_tool(const char *cmd, const char *input, GError **err) {
   return g_strdup(g_strstrip(out));
 }
 
-char *wg_genkey(GError **err) { return wg_tool("genkey", NULL, err); }
-char *wg_pubkey(const char *privkey, GError **err) { return wg_tool("pubkey", privkey, err); }
+/* {private, public} key pair in a worker thread: a given private key is
+ * only derived, NULL generates a new one */
+static void keys_thread(GTask *t, gpointer src, gpointer data, GCancellable *c) {
+  (void)src, (void)c;
+  GError *err = NULL;
+  g_autofree char *priv = data ? g_strdup(data) : wg_tool("genkey", NULL, &err);
+  char *pub = priv ? wg_tool("pubkey", priv, &err) : NULL;
+  if (!pub) {
+    g_task_return_error(t, err);
+    return;
+  }
+  char **pair = g_new0(char *, 3);
+  pair[0] = g_steal_pointer(&priv);
+  pair[1] = pub;
+  g_task_return_pointer(t, pair, (GDestroyNotify)g_strfreev);
+}
+
+static void wg_keys_async(const char *priv, GAsyncReadyCallback cb, gpointer ud) {
+  GTask *t = g_task_new(NULL, NULL, cb, ud);
+  g_task_set_task_data(t, g_strdup(priv), g_free);
+  g_task_run_in_thread(t, keys_thread);
+  g_object_unref(t);
+}
 
 /* ---------- create ---------- */
 
@@ -212,7 +233,31 @@ static NMWireGuardPeer *build_peer(const WgNew *n, GError **err) {
   return p;
 }
 
-gboolean wg_create(const WgNew *n, char **pubkey, GError **err) {
+typedef struct {
+  NMConnection *c;
+  WgCreated done;
+} Create;
+
+static void keys_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  (void)src;
+  Create *cr = ud;
+  const char *id = nm_connection_get_id(cr->c);
+  g_autoptr(GError) err = NULL;
+  g_auto(GStrv) pair = g_task_propagate_pointer(G_TASK(res), &err);
+  if (pair) {
+    /* system-owned: stored by NetworkManager */
+    g_object_set(nm_connection_get_setting(cr->c, NM_TYPE_SETTING_WIREGUARD), NM_SETTING_WIREGUARD_PRIVATE_KEY,
+                 pair[0], NULL);
+    nm_client_add_connection_async(net_client(), cr->c, TRUE, NULL, created_cb, g_strdup(id));
+    cr->done(id, pair[1]);
+  } else {
+    app_log(LOG_ERR, "Creating %s failed: %s", id, err->message);
+  }
+  g_object_unref(cr->c);
+  g_free(cr);
+}
+
+gboolean wg_create(const WgNew *n, WgCreated done, GError **err) {
   if (!nm_utils_is_valid_iface_name(n->ifname, NULL) || strlen(n->ifname) > 15)
     return bad(err, "interface name (1–15 characters, no spaces or slashes)", n->ifname);
   if (wg_ifname_owner(n->ifname))
@@ -244,25 +289,18 @@ gboolean wg_create(const WgNew *n, char **pubkey, GError **err) {
   NMWireGuardPeer *peer = NULL;
   if (n->peer_key && *n->peer_key && !(peer = build_peer(n, err)))
     return FALSE;
-  g_autofree char *priv = wg_genkey(err);
-  *pubkey = priv ? wg_pubkey(priv, err) : NULL;
-  if (!*pubkey) {
-    if (peer)
-      nm_wireguard_peer_unref(peer);
-    return FALSE;
-  }
   NMSetting *w = nm_setting_wireguard_new();
-  g_object_set(w, NM_SETTING_WIREGUARD_PRIVATE_KEY, priv, NULL); /* system-owned: stored by NetworkManager */
   if (peer) {
     nm_setting_wireguard_append_peer(NM_SETTING_WIREGUARD(w), peer);
     nm_wireguard_peer_unref(peer);
   }
   nm_connection_add_setting(c, w);
-  if (!nm_connection_verify(c, err)) {
-    g_clear_pointer(pubkey, g_free);
+  if (!nm_connection_verify(c, err))
     return FALSE;
-  }
-  nm_client_add_connection_async(net_client(), c, TRUE, NULL, created_cb, g_strdup(n->ifname));
+  Create *cr = g_new0(Create, 1);
+  cr->c = g_steal_pointer(&c);
+  cr->done = done;
+  wg_keys_async(NULL, keys_cb, cr);
   return TRUE;
 }
 
@@ -270,15 +308,23 @@ gboolean wg_create(const WgNew *n, char **pubkey, GError **err) {
 
 static GHashTable *pubkeys; /* uuid → public key, "" = not readable */
 
+static void pubkey_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  (void)src;
+  g_auto(GStrv) pair = g_task_propagate_pointer(G_TASK(res), NULL);
+  g_hash_table_replace(pubkeys, ud, g_strdup(pair ? pair[1] : ""));
+  app_dirty();
+}
+
 static void secrets_cb(GObject *src, GAsyncResult *res, gpointer ud) {
   g_autofree char *uuid = ud;
   g_autoptr(GVariant) v = nm_remote_connection_get_secrets_finish(NM_REMOTE_CONNECTION(src), res, NULL);
   g_autoptr(GVariant) w = v ? g_variant_lookup_value(v, NM_SETTING_WIREGUARD_SETTING_NAME, NULL) : NULL;
   const char *priv = NULL;
-  char *pub = NULL;
-  if (w && g_variant_lookup(w, NM_SETTING_WIREGUARD_PRIVATE_KEY, "&s", &priv))
-    pub = wg_pubkey(priv, NULL);
-  g_hash_table_replace(pubkeys, g_steal_pointer(&uuid), pub ? pub : g_strdup(""));
+  if (w && g_variant_lookup(w, NM_SETTING_WIREGUARD_PRIVATE_KEY, "&s", &priv)) {
+    wg_keys_async(priv, pubkey_cb, g_steal_pointer(&uuid));
+    return;
+  }
+  g_hash_table_replace(pubkeys, g_steal_pointer(&uuid), g_strdup(""));
   app_dirty();
 }
 

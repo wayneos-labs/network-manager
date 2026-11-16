@@ -47,16 +47,6 @@ static void set_status(const char *fmt, ...) {
 /* ---------- vendors ---------- */
 
 static const char *vendor_of(const char *mac) {
-  if (!vendors) {
-    vendors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    g_autofree char *data = NULL;
-    if (g_file_get_contents("/usr/share/nmap/nmap-mac-prefixes", &data, NULL, NULL)) {
-      g_auto(GStrv) lines = g_strsplit(data, "\n", -1);
-      for (char **l = lines; *l; l++)
-        if (**l != '#' && strlen(*l) > 7 && (*l)[6] == ' ')
-          g_hash_table_insert(vendors, g_strndup(*l, 6), g_strdup(*l + 7));
-    }
-  }
   char key[7] = {0};
   for (int i = 0, k = 0; mac[i] && k < 6; i++)
     if (g_ascii_isxdigit(mac[i]))
@@ -64,7 +54,42 @@ static const char *vendor_of(const char *mac) {
   /* locally administered (randomized) MACs have no vendor */
   if (strlen(key) == 6 && (g_ascii_xdigit_value(key[1]) & 2))
     return "randomized MAC";
-  return g_hash_table_lookup(vendors, key);
+  return vendors ? g_hash_table_lookup(vendors, key) : NULL;
+}
+
+/* nmap's list has ~40k lines: parsed in a worker thread on the first scan */
+static void vendors_thread(GTask *t, gpointer src, gpointer data, GCancellable *c) {
+  (void)src, (void)data, (void)c;
+  GHashTable *v = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  g_autofree char *text = NULL;
+  if (g_file_get_contents("/usr/share/nmap/nmap-mac-prefixes", &text, NULL, NULL)) {
+    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+    for (char **l = lines; *l; l++)
+      if (**l != '#' && strlen(*l) > 7 && (*l)[6] == ' ')
+        g_hash_table_insert(v, g_strndup(*l, 6), g_strdup(*l + 7));
+  }
+  g_task_return_pointer(t, v, (GDestroyNotify)g_hash_table_unref);
+}
+
+static void vendors_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  (void)src, (void)ud;
+  vendors = g_task_propagate_pointer(G_TASK(res), NULL);
+  for (guint i = 0; hosts && i < hosts->len; i++) {
+    LanHost *h = hosts->pdata[i];
+    if (!h->vendor && h->mac)
+      h->vendor = g_strdup(vendor_of(h->mac));
+  }
+  app_dirty();
+}
+
+static void load_vendors(void) {
+  static gboolean started;
+  if (started)
+    return;
+  started = TRUE;
+  GTask *t = g_task_new(NULL, NULL, vendors_cb, NULL);
+  g_task_run_in_thread(t, vendors_thread);
+  g_object_unref(t);
 }
 
 /* ---------- subnet ---------- */
@@ -200,6 +225,7 @@ void lan_scan(const char *want) {
   net = self & mask;
   g_free(iface);
   iface = g_strdup(nm_device_get_ip_iface(d) ? nm_device_get_ip_iface(d) : nm_device_get_iface(d));
+  load_vendors();
   if (hosts)
     g_ptr_array_unref(hosts);
   hosts = g_ptr_array_new_with_free_func((GDestroyNotify)host_free);
