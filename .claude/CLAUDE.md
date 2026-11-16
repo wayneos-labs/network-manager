@@ -1,0 +1,57 @@
+# network-manager
+
+TUI network manager for Ubuntu covering all networking: devices, Wi-Fi, wired, VPN, hotspot, DNS/IP, diagnostics, traffic, automation. Sibling of `../bluetooth-manager` and `../audio-manager` — keep the same stack, structure, UI look, keys, tray mode and code style; reuse their code where possible (read their `.claude/CLAUDE.md`, `src/`, README first; audio-manager is the newest/most complete).
+
+## Features
+- Devices: list all (wired, Wi-Fi, bridge, bond, VLAN, tun, WireGuard), state, MAC, speed/duplex, driver; connect/disconnect, managed toggle, MAC randomization; airplane/rfkill toggles (Wi-Fi, WWAN)
+- Wi-Fi: scan + list (signal bars, band/channel, security), connect incl. hidden/enterprise (802.1X), forget, autoconnect + priority, hotspot (create/stop), share via terminal QR code
+- Connections: full editor — IPv4/IPv6 (auto/manual/link-local/disabled), addresses, gateway, routes, DNS + search domains, MTU, metered, autoconnect, zone; clone/delete/export
+- VPN: WireGuard (create, import `.conf`, peers, keys, show handshake/transfer), OpenVPN/L2TP/PPTP/vpnc via NM plugins (import file), connect/disconnect, secrets agent for password/OTP prompts
+- Virtual: bridge, bond, VLAN create/edit
+- DNS/system: current resolvers (systemd-resolved), per-connection DNS, flush cache, hostname, connectivity check + captive portal
+- Diagnostics: ping, traceroute (`mtr`), DNS lookup, port check, public IP + geo, latency graph
+- Traffic: per-interface throughput sparklines, session/day totals, data-cap counter for metered links
+- Smart rules: auto-VPN on untrusted Wi-Fi, trusted SSID list, VPN kill-switch, wired↔Wi-Fi auto-switch, per-network DNS profiles
+- LAN scan: hosts on local subnet (ARP table / neighbour probe; `nmap` optional)
+
+## Stack
+- C17, CMake (CLion project)
+- NetworkManager via **libnm** (`libnm-dev`, approved; async API on GLib main loop; `NMSecretAgentOld` subclass for secrets) — no `nmcli` output parsing; `nmcli connection import` only if libnm VPN-plugin import is impractical
+- UI: notcurses (`libnotcurses-dev`) · Event loop: GLib main loop · D-Bus: GIO GDBus
+- `libqrencode-dev` for Wi-Fi QR (approved, installed; not linked yet)
+- `--tray` background mode + `gnome-shell-extension/` (uuid `network-manager@wayneos-labs.github.io`), D-Bus iface `io.github.network_manager.Tray` — copy pattern from audio-manager `tray.c` / `gnome-shell-extension/extension.js` (IconName prop, Open, CloseUi, GetMenu `a(usu)`, ActivateMenu)
+
+## Target system
+Ubuntu 24.04, NetworkManager 1.46.0, GNOME Shell 46, systemd-resolved. VPN plugins installed: openvpn, l2tp, pptp, vpnc; wireguard-tools. Polkit lets the active user modify connections (no sudo).
+
+## Build
+cmake -B build && cmake --build build
+./build/network-manager            # TUI;  --tray for background indicator
+cmake --install build --prefix ~/.local   # user install incl. .desktop, icons, extension
+
+## Layout (src/)
+Done:
+- `nm.c` libnm model (`net_` prefix — libnm owns `nm_`; NMClient async, device signals → log, connect/disconnect)
+- `wifi.c` networks = APs grouped by SSID (strongest BSS, saved conn via `nm_access_point_filter_connections`), security, scan, radio (`nm_client_dbus_set_property` WirelessEnabled), connect (saved → activate; new → add_and_activate with partial `wireless-security` key-mgmt [+psk]), forget
+- `agent.c` NMSecretAgentOld subclass (TUI only): psk (wpa-psk/sae) + 802.1X password via `ui_secret`; prompt tag `secret:<path>:<setting>` for cancel. Header `<nm-secret-agent-old.h>` is not in `NetworkManager.h`
+- `ui.c` views Devices · Wi-Fi (per-view selection by key: iface / SSID), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
+- `main.c` log, keys, item menu, Wi-Fi password prompt before new secured connects, settings, loop · `config.c` `[settings]` bools
+- `tray.c` `--tray`: icon `network-manager[-offline]-symbolic`, menu = Wi-Fi switch + networks (unsaved secured → NM asks an agent, i.e. GNOME Shell's dialog) + wired switches · `gnome-shell-extension/` left click open/raise/close, right click menu
+- `data/` icons + `.desktop.in`; CMake installs binary, icons, extension, .desktop
+
+Planned:
+- `conn.c` connection editor/import/export · `wg.c` WireGuard · `vpn.c` plugin VPNs · hidden/enterprise Wi-Fi, hotspot, QR (`qr.c`)
+- `diag.c` ping/mtr/dns/port/public IP · `traffic.c` `/sys/class/net/*/statistics` sampling · `lan.c` LAN scan
+- `smart.c` rules (shared by TUI + tray; pause in tray while TUI owns `…UI` name, like audio-manager)
+
+## Notes
+- Config: `~/.config/network-manager/config.ini` · log: `~/.local/state/network-manager/events.log`
+- Name clashes with Ubuntu's `network-manager` package (daemon binary is `NetworkManager`) — fine for the binary, never package under that name.
+- Don't break the live wired link (enp7s0) or WireGuard `SOLLOG` while testing — use test connections.
+- Wi-Fi `wlp6s0` "unavailable" = Wi-Fi radio soft-disabled (`nmcli radio wifi`); ask the user before enabling it.
+- Running a second `--tray` opens the TUI in gnome-terminal (by design) — mind that when testing the tray.
+- Test the tray headless with `gdbus call --session --dest io.github.network_manager.Tray --object-path /io/github/network_manager/Tray --method io.github.network_manager.Tray.GetMenu`.
+- No `nm_device_get_ifindex` in libnm: identify devices by iface name.
+- TUI can't run headless (`script`, no tmux): notcurses init blocks on terminal queries. Test the model with a scratch harness linking `nm.c`.
+- notcurses 3.0.7: lone Esc arrives as Alt+next key (see bluetooth-manager `main.c`).
+- New deps need approval. Keep NM logic separable from UI.
