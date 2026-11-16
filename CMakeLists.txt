@@ -20,6 +20,7 @@ add_executable(network-manager
   src/qr.c
   src/conn.c
   src/wg.c
+  src/vpn.c
   src/diag.c
   src/traffic.c
   src/lan.c

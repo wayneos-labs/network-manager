@@ -11,7 +11,9 @@ Interactive terminal network manager for Ubuntu. Talks to NetworkManager through
 - **QR share** (`S`): show a saved or open Wi-Fi network (or the hotspot) as a QR code that phone cameras join directly.
 - **Connections**: all saved connections (Ethernet, Wi-Fi, WireGuard, VPN, bridges, …) with type, state, device, autoconnect, file and IP settings. Activate (`c`), deactivate (`d`), delete (`X`).
 - **Editor** (`e`): autoconnect, autoconnect priority, metered, MTU, and per IPv4/IPv6: method (auto/manual/link-local/shared/disabled, …), addresses, gateway, routes (`dest/prefix [via gw] [metric n]`), DNS servers, search domains, ignore automatic DNS. Changes go to a copy; *Save and apply now* applies them without reconnecting where NetworkManager allows it.
-- **WireGuard**: create a connection with a fresh key pair (`W`; shows this side's public key), import a `wg-quick` `.conf` (`I`), add/edit/remove peers (`p`). Details show peers, endpoints, allowed IPs and interface traffic; handshakes and per-peer traffic optionally (see [WireGuard handshakes](#wireguard-handshakes)). New and imported connections start with autoconnect off.
+- **VPN import** (`I`): WireGuard `wg-quick` files, and through NetworkManager's VPN plugins OpenVPN (`.ovpn`), L2TP, vpnc and whatever else is installed. Imported connections start with autoconnect off; a second one with the same name is refused.
+- **VPN logins**: the built-in secret agent asks for VPN passwords, certificate passwords and one-time codes (OpenVPN challenge, shown with the server's prompt text) in the terminal UI — one prompt after another, codes visible, passwords as dots.
+- **WireGuard**: create a connection with a fresh key pair (`W`; shows this side's public key), add/edit/remove peers (`p`). Details show peers, endpoints, allowed IPs and interface traffic; handshakes and per-peer traffic optionally (see [WireGuard handshakes](#wireguard-handshakes)). New and imported connections start with autoconnect off.
 - **Traffic**: download/upload rate per interface with a 24 s braille sparkline; the details show two-minute braille graphs, peak, session and since-up totals.
 - **Diagnostics**: ping with a braille latency graph (30 packets, two per cell; a lost one is a full red column), traceroute (`mtr`), DNS lookup (A/AAAA, MX, NS, TXT, reverse), TCP port check, connectivity / captive-portal check (NetworkManager's own check), public IP and location. Output streams into the details panel.
 - **LAN scan**: hosts on the local subnet with name, MAC and vendor, this machine and the gateway marked, phones with private addresses shown as "randomized MAC"; no root needed. Port scan of a host with `nmap -F`, or jump to ping/traceroute for it.
@@ -122,7 +124,7 @@ The extension finds the terminal window by its title ("Network Manager"), which 
 | `e` | Edit autoconnect, priority, metered, MTU, IPv4/IPv6 addresses, gateway, routes, DNS |
 | `X` | Delete (asks first) |
 | `W` | New WireGuard connection |
-| `I` | Import a WireGuard `.conf` |
+| `I` | Import a VPN: WireGuard `.conf`, OpenVPN `.ovpn`, L2TP, vpnc, … |
 | `p` | WireGuard peers: add, edit, remove (saved and applied right away) |
 
 ### Diagnostics
@@ -190,5 +192,6 @@ It is asked every 5 s while an active WireGuard connection is shown; sudo logs e
 - Public IP asks `api.ipify.org` and `ipinfo.io`; they see your address. Nothing else is sent anywhere.
 - The LAN scan sends one empty UDP packet to every address of the subnet (port 9) and reads the kernel's neighbour table; subnets larger than /22 are limited to the /22 around this machine. Vendor names come from nmap's MAC list, so newer devices may show none.
 - WireGuard keys come from `wg genkey` / `wg pubkey`; private keys never leave NetworkManager.
+- VPN plugins limit what an import keeps: OpenVPN's importer drops `static-challenge` (one-time codes still work when the server asks during the login), L2TP files carry no password flags (you are asked for the password).
 - Two connections for the same interface name are refused: on Ubuntu 24.04, adding a second one made NetworkManager 1.46 crash (netplan integration).
 - Peer changes save the WireGuard secrets explicitly — an update without them made NetworkManager drop all of them after a peer was removed.

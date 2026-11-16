@@ -1206,7 +1206,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "activate", 'c'},       {"d", "deactivate", 'd'}},
     {{"e", "edit", 'e'},    {"X", "delete", 'X'}},
-    {{"W", "new WireGuard", 'W'},  {"I", "import WireGuard", 'I'}},
+    {{"W", "new WireGuard", 'W'},  {"I", "import VPN", 'I'}},
     {{"p", "WireGuard peers", 'p'}, {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},

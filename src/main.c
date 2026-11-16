@@ -7,6 +7,7 @@
 #include "nm.h"
 #include "qr.h"
 #include "traffic.h"
+#include "vpn.h"
 #include "tray.h"
 #include "wg.h"
 #include "ui.h"
@@ -992,7 +993,7 @@ static void show_help(void) {
           "h  connect to a hidden network    H  hotspot: start (name, password) · stop / show\n"
           "Connections view: e  edit autoconnect, priority, metered, MTU, IPv4/IPv6 addresses,\n"
           "gateway, routes, DNS (save, or save and apply live)\n"
-          "c/d  activate / deactivate    X  delete    I  import a WireGuard .conf\n"
+          "c/d  activate / deactivate    X  delete    I  import a VPN (WireGuard, OpenVPN, L2TP, …)\n"
           "W  new WireGuard connection (generates the key pair, shows this side's public key)\n"
           "p  WireGuard peers: add, edit, remove (saved and applied right away)\n"
           "WireGuard handshakes need root: allow `/usr/bin/wg show` in sudoers (NOPASSWD), then enable in o\n"
@@ -1160,7 +1161,7 @@ static void lan_menu(LanHost *h) {
 static void import_cb(const char *text, gpointer ud) {
   (void)ud;
   if (text && *text)
-    wg_import(text);
+    vpn_import(text);
 }
 
 static void set_view(int v) {
@@ -1207,8 +1208,11 @@ static void handle_key(const ncinput *ni) {
     return;
   }
   if (k == 'I' && ui_view() == V_CONNECTIONS) {
-    ui_prompt("Import WireGuard", "Path of a wg-quick .conf file (its name becomes the interface name):", "~/",
-              FALSE, NULL, import_cb, NULL, NULL);
+    g_autofree char *names = vpn_plugin_names();
+    g_autofree char *msg = g_strdup_printf("Path of a VPN configuration: WireGuard .conf (its name becomes the "
+                                           "interface name) or a file for %s (e.g. OpenVPN .ovpn):",
+                                           *names ? names : "no installed VPN plugin");
+    ui_prompt("Import VPN", msg, "~/", FALSE, NULL, import_cb, NULL, NULL);
     return;
   }
   if (k == 'i' && ui_view() == V_LAN) {
@@ -1349,6 +1353,25 @@ static gboolean on_signal(gpointer ud) {
   return G_SOURCE_CONTINUE;
 }
 
+/* GLib log output (VPN plugins print g_message, libnm criticals) would
+ * scribble over the terminal UI: send it to the event log instead */
+static GLogWriterOutput log_writer(GLogLevelFlags level, const GLogField *fields, gsize n, gpointer ud) {
+  (void)ud;
+  if (level & G_LOG_LEVEL_DEBUG)
+    return G_LOG_WRITER_HANDLED;
+  const char *msg = NULL, *domain = NULL;
+  for (gsize i = 0; i < n; i++) {
+    if (g_str_equal(fields[i].key, "MESSAGE"))
+      msg = fields[i].value;
+    else if (g_str_equal(fields[i].key, "GLIB_DOMAIN"))
+      domain = fields[i].value;
+  }
+  app_log(level & (G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL) ? LOG_ERR
+          : level & G_LOG_LEVEL_WARNING ? LOG_WARN : LOG_INFO,
+          "%s%s%s", domain ? domain : "", domain ? ": " : "", msg ? msg : "?");
+  return G_LOG_WRITER_HANDLED;
+}
+
 /* ---------- sharing on request (tray menu, --share) ---------- */
 
 /* ssid "" = the hotspot */
@@ -1428,6 +1451,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Failed to initialize the terminal (notcurses)\n");
     return 1;
   }
+  g_log_set_writer_func(log_writer, NULL, NULL);
   app_log(LOG_INFO, "Network Manager started · press ? for help");
   net_init();
   agent_init();
