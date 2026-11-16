@@ -26,12 +26,12 @@ const char *conn_type_label(NMConnection *c) {
   };
   const char *t = nm_connection_get_connection_type(c);
   if (g_strcmp0(t, NM_SETTING_VPN_SETTING_NAME) == 0) {
-    static char buf[64]; /* "org.freedesktop.NetworkManager.openvpn" → "VPN (openvpn)" */
+    /* "org.freedesktop.NetworkManager.openvpn" → "VPN (openvpn)", interned: stays valid */
     NMSettingVpn *v = nm_connection_get_setting_vpn(c);
     const char *svc = v ? nm_setting_vpn_get_service_type(v) : NULL;
     const char *dot = svc ? strrchr(svc, '.') : NULL;
-    g_snprintf(buf, sizeof buf, "VPN (%s)", dot ? dot + 1 : svc ? svc : "?");
-    return buf;
+    g_autofree char *label = g_strdup_printf("VPN (%s)", dot ? dot + 1 : svc ? svc : "?");
+    return g_intern_string(label);
   }
   for (guint i = 0; i < G_N_ELEMENTS(types); i++)
     if (g_strcmp0(t, types[i].type) == 0)
@@ -39,12 +39,14 @@ const char *conn_type_label(NMConnection *c) {
   return t ? t : "?";
 }
 
-static gint conn_cmp(gconstpointer pa, gconstpointer pb) {
+/* ud: set of active UUIDs, collected once per sort */
+static gint conn_cmp(gconstpointer pa, gconstpointer pb, gpointer ud) {
   NMConnection *a = *(NMConnection **)pa, *b = *(NMConnection **)pb;
-  gboolean aa = conn_active(a) != NULL, ab = conn_active(b) != NULL;
+  gboolean aa = g_hash_table_contains(ud, nm_connection_get_uuid(a));
+  gboolean ab = g_hash_table_contains(ud, nm_connection_get_uuid(b));
   if (aa != ab)
     return aa ? -1 : 1;
-  int t = g_strcmp0(conn_type_label(a), conn_type_label(b)); /* label is a static buffer for VPNs */
+  int t = g_strcmp0(conn_type_label(a), conn_type_label(b));
   return t ? t : g_utf8_collate(nm_connection_get_id(a), nm_connection_get_id(b));
 }
 
@@ -52,9 +54,13 @@ GPtrArray *conn_list(void) {
   GPtrArray *out = g_ptr_array_new();
   NMClient *c = net_client();
   const GPtrArray *all = c ? nm_client_get_connections(c) : NULL;
+  const GPtrArray *acs = c ? nm_client_get_active_connections(c) : NULL;
+  g_autoptr(GHashTable) active = g_hash_table_new(g_str_hash, g_str_equal);
+  for (guint i = 0; acs && i < acs->len; i++)
+    g_hash_table_add(active, (gpointer)nm_active_connection_get_uuid(acs->pdata[i]));
   for (guint i = 0; all && i < all->len; i++)
     g_ptr_array_add(out, all->pdata[i]);
-  g_ptr_array_sort(out, conn_cmp);
+  g_ptr_array_sort_with_data(out, conn_cmp, active);
   return out;
 }
 
@@ -113,8 +119,9 @@ void conn_delete(NMRemoteConnection *rc) {
 NMSettingIPConfig *conn_ip(NMConnection *c, int family) {
   NMSettingIPConfig *s = family == AF_INET ? nm_connection_get_setting_ip4_config(c)
                                            : nm_connection_get_setting_ip6_config(c);
-  if (!s) {
+  if (!s) { /* with a method: a setting without one fails verification */
     s = NM_SETTING_IP_CONFIG(family == AF_INET ? nm_setting_ip4_config_new() : nm_setting_ip6_config_new());
+    g_object_set(s, NM_SETTING_IP_CONFIG_METHOD, "auto", NULL);
     nm_connection_add_setting(c, NM_SETTING(s));
   }
   return s;
@@ -235,13 +242,9 @@ static void reapplied_cb(GObject *src, GAsyncResult *res, gpointer ud) {
     app_log(LOG_WARN, "%s: applying failed (%s) — reconnect to use the new settings", iface, err->message);
 }
 
-typedef struct {
-  char *uuid;
-  gboolean apply;
-} SaveReq;
-
+/* ud: GINT_TO_POINTER(apply) */
 static void saved_cb(GObject *src, GAsyncResult *res, gpointer ud) {
-  SaveReq *r = ud;
+  gboolean apply = GPOINTER_TO_INT(ud);
   g_autoptr(GError) err = NULL;
   g_autoptr(GVariant) v = nm_remote_connection_update2_finish(NM_REMOTE_CONNECTION(src), res, &err);
   NMConnection *c = NM_CONNECTION(src);
@@ -249,25 +252,21 @@ static void saved_cb(GObject *src, GAsyncResult *res, gpointer ud) {
     app_log(LOG_ERR, "%s: saving failed: %s", nm_connection_get_id(c), err->message);
   } else {
     app_log(LOG_OK, "%s: saved", nm_connection_get_id(c));
-    NMActiveConnection *ac = r->apply ? conn_active(c) : NULL;
+    NMActiveConnection *ac = apply ? conn_active(c) : NULL;
     const GPtrArray *devs = ac ? nm_active_connection_get_devices(ac) : NULL;
     /* NULL connection: reapply the saved profile */
     for (guint i = 0; devs && i < devs->len; i++)
       nm_device_reapply_async(devs->pdata[i], NULL, 0, 0, NULL, reapplied_cb, NULL);
   }
-  g_free(r->uuid);
-  g_free(r);
 }
 
 gboolean conn_save(NMRemoteConnection *rc, NMConnection *edited, gboolean apply, GError **err) {
   if (!nm_connection_verify(edited, err))
     return FALSE;
-  SaveReq *r = g_new0(SaveReq, 1);
-  r->uuid = g_strdup(nm_connection_get_uuid(edited));
-  r->apply = apply;
-  /* edited has no secrets (they are not loaded); NetworkManager keeps the stored ones */
+  /* editor copies have no secrets and NetworkManager keeps the stored ones; peer
+   * changes (wg.c) put the secrets in first, see there */
   nm_remote_connection_update2(rc, nm_connection_to_dbus(edited, NM_CONNECTION_SERIALIZE_ALL),
-                               NM_SETTINGS_UPDATE2_FLAG_TO_DISK, NULL, NULL, saved_cb, r);
+                               NM_SETTINGS_UPDATE2_FLAG_TO_DISK, NULL, NULL, saved_cb, GINT_TO_POINTER(apply));
   return TRUE;
 }
 

@@ -149,18 +149,6 @@ const WgPeer *wg_peer(const char *iface, const char *pubkey) {
   return w && pubkey ? g_hash_table_lookup(w->peers, pubkey) : NULL;
 }
 
-static gboolean read_u64(const char *iface, const char *name, guint64 *v) {
-  g_autofree char *path = g_build_filename("/sys/class/net", iface, "statistics", name, NULL);
-  g_autofree char *s = NULL;
-  if (!g_file_get_contents(path, &s, NULL, NULL))
-    return FALSE;
-  *v = g_ascii_strtoull(s, NULL, 10);
-  return TRUE;
-}
-
-gboolean wg_iface_bytes(const char *iface, guint64 *rx, guint64 *tx) {
-  return iface && strchr(iface, '/') == NULL && read_u64(iface, "rx_bytes", rx) && read_u64(iface, "tx_bytes", tx);
-}
 
 /* ---------- keys (wireguard-tools; libnm has no Curve25519) ---------- */
 
@@ -318,7 +306,7 @@ static NMSettingWireGuard *wg_setting(NMConnection *c) {
  * change the peers and save. Without readable secrets nothing is saved. */
 
 typedef struct {
-  int idx;               /* peer to replace or remove; -1 = append */
+  char *key;             /* public key of the peer to replace or remove; NULL = append */
   gboolean remove;
   NMWireGuardPeer *peer; /* new peer (sealed), NULL when removing */
 } PeerOp;
@@ -326,7 +314,16 @@ typedef struct {
 static void peer_op_free(PeerOp *op) {
   if (op->peer)
     nm_wireguard_peer_unref(op->peer);
+  g_free(op->key);
   g_free(op);
+}
+
+/* position of a peer by public key: indexes shift when peers change meanwhile */
+static int peer_index(NMSettingWireGuard *s, const char *key) {
+  for (guint i = 0; key && i < nm_setting_wireguard_get_peers_len(s); i++)
+    if (g_strcmp0(nm_wireguard_peer_get_public_key(nm_setting_wireguard_get_peer(s, i)), key) == 0)
+      return (int)i;
+  return -1;
 }
 
 static void peer_secrets_cb(GObject *src, GAsyncResult *res, gpointer ud) {
@@ -342,16 +339,22 @@ static void peer_secrets_cb(GObject *src, GAsyncResult *res, gpointer ud) {
     return;
   }
   NMSettingWireGuard *s = wg_setting(c);
+  int idx = peer_index(s, op->key);
+  if (op->key && idx < 0) {
+    app_log(LOG_WARN, "%s: peers not changed — that peer was changed or removed meanwhile", id);
+    peer_op_free(op);
+    return;
+  }
   if (op->remove) {
-    nm_setting_wireguard_remove_peer(s, op->idx);
-  } else if (op->idx >= 0) {
+    nm_setting_wireguard_remove_peer(s, idx);
+  } else if (idx >= 0) {
     /* keep the stored preshared key of the peer being edited */
-    NMWireGuardPeer *old = nm_setting_wireguard_get_peer(s, op->idx);
+    NMWireGuardPeer *old = nm_setting_wireguard_get_peer(s, idx);
     NMWireGuardPeer *p = nm_wireguard_peer_new_clone(op->peer, FALSE);
     nm_wireguard_peer_set_preshared_key(p, nm_wireguard_peer_get_preshared_key(old), FALSE);
     nm_wireguard_peer_set_preshared_key_flags(p, nm_wireguard_peer_get_preshared_key_flags(old));
     nm_wireguard_peer_seal(p);
-    nm_setting_wireguard_set_peer(s, p, op->idx);
+    nm_setting_wireguard_set_peer(s, p, idx);
     nm_wireguard_peer_unref(p);
   } else {
     nm_setting_wireguard_append_peer(s, op->peer);
@@ -365,11 +368,14 @@ static void peer_op_start(NMRemoteConnection *rc, PeerOp *op) {
   nm_remote_connection_get_secrets_async(rc, NM_SETTING_WIREGUARD_SETTING_NAME, NULL, peer_secrets_cb, op);
 }
 
-/* idx -1 adds. Input is checked now; the save follows asynchronously */
-gboolean wg_peer_set(NMRemoteConnection *rc, int idx, const WgPeerSpec *spec, GError **err) {
+/* key NULL adds. Input is checked now; the save follows asynchronously */
+gboolean wg_peer_set(NMRemoteConnection *rc, const char *key, const WgPeerSpec *spec, GError **err) {
   NMSettingWireGuard *s = wg_setting(NM_CONNECTION(rc));
   if (!s)
     return bad(err, "connection", "not WireGuard");
+  int idx = peer_index(s, key);
+  if (key && idx < 0)
+    return bad(err, "peer (changed or removed meanwhile)", key);
   NMWireGuardPeer *p = nm_wireguard_peer_new();
   gboolean ok = nm_wireguard_peer_set_public_key(p, spec->public_key, FALSE) ||
                 bad(err, "peer public key (44 base64 characters)", spec->public_key);
@@ -397,18 +403,18 @@ gboolean wg_peer_set(NMRemoteConnection *rc, int idx, const WgPeerSpec *spec, GE
   }
   nm_wireguard_peer_seal(p);
   PeerOp *op = g_new0(PeerOp, 1);
-  op->idx = idx;
+  op->key = g_strdup(key);
   op->peer = p;
   peer_op_start(rc, op);
   return TRUE;
 }
 
-gboolean wg_peer_remove(NMRemoteConnection *rc, guint idx, GError **err) {
+gboolean wg_peer_remove(NMRemoteConnection *rc, const char *key, GError **err) {
   NMSettingWireGuard *s = wg_setting(NM_CONNECTION(rc));
-  if (!s || idx >= nm_setting_wireguard_get_peers_len(s))
-    return bad(err, "peer", "gone");
+  if (!s || peer_index(s, key) < 0)
+    return bad(err, "peer (changed or removed meanwhile)", key);
   PeerOp *op = g_new0(PeerOp, 1);
-  op->idx = (int)idx;
+  op->key = g_strdup(key);
   op->remove = TRUE;
   peer_op_start(rc, op);
   return TRUE;

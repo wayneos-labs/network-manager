@@ -100,16 +100,27 @@ GPtrArray *lan_ifaces(void) {
   return out;
 }
 
+/* the kernel name (ip_iface) is what we store and list; NetworkManager's own
+ * name differs for ppp/modems and some VPNs */
+static NMDevice *device_by_name(const char *name) {
+  const GPtrArray *devs = net_devices();
+  for (guint i = 0; devs && name && i < devs->len; i++)
+    if (g_strcmp0(nm_device_get_ip_iface(devs->pdata[i]), name) == 0 ||
+        g_strcmp0(nm_device_get_iface(devs->pdata[i]), name) == 0)
+      return devs->pdata[i];
+  return NULL;
+}
+
 static NMDevice *pick_device(const char *name) {
   NMClient *c = net_client();
   if (name)
-    return net_device(name);
+    return device_by_name(name);
   NMActiveConnection *pc = c ? nm_client_get_primary_connection(c) : NULL;
   const GPtrArray *devs = pc ? nm_active_connection_get_devices(pc) : NULL;
   if (devs && devs->len && first_v4(devs->pdata[0]))
     return devs->pdata[0];
   g_autoptr(GPtrArray) all = lan_ifaces();
-  return all->len ? net_device(all->pdata[0]) : NULL;
+  return all->len ? device_by_name(all->pdata[0]) : NULL;
 }
 
 /* ---------- scan ---------- */

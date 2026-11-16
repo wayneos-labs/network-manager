@@ -63,9 +63,8 @@ static void prompt_cb(const char *text, gpointer ud) {
     req_free(r);
     return;
   }
-  glong len = g_utf8_strlen(text, -1);
-  if (g_str_equal(r->key, NM_SETTING_WIRELESS_SECURITY_PSK) && (len < 8 || len > 64)) {
-    ask(r, "Wi-Fi passwords have 8 to 63 characters (or 64 hex digits).");
+  if (g_str_equal(r->key, NM_SETTING_WIRELESS_SECURITY_PSK) && !nm_utils_wpa_psk_valid(text)) {
+    ask(r, "Wi-Fi passwords have 8 to 63 bytes (accented letters count double) or 64 hex digits.");
     return;
   }
   GVariantBuilder s, all;

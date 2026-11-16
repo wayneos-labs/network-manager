@@ -123,9 +123,8 @@ static void password_cb(const char *text, gpointer ud) {
   const char *ssid = ud;
   if (!text)
     return;
-  glong len = g_utf8_strlen(text, -1);
-  if (len < 8 || len > 64) {
-    ask_password(ssid, "Wi-Fi passwords have 8 to 63 characters (or 64 hex digits).");
+  if (!nm_utils_wpa_psk_valid(text)) {
+    ask_password(ssid, "Wi-Fi passwords have 8 to 63 bytes (accented letters count double) or 64 hex digits.");
     return;
   }
   g_autoptr(NetAp) a = wifi_find(ssid);
@@ -174,12 +173,11 @@ static void hidden_password_cb(const char *text, gpointer ud) {
   Hidden *h = ud;
   if (!text)
     return;
-  glong len = g_utf8_strlen(text, -1);
-  if (len < 8 || len > 64) {
+  if (!nm_utils_wpa_psk_valid(text)) {
     Hidden *again = g_new0(Hidden, 1);
     again->ssid = g_strdup(h->ssid);
     again->sec = h->sec;
-    hidden_password(again, "Wi-Fi passwords have 8 to 63 characters (or 64 hex digits).");
+    hidden_password(again, "Wi-Fi passwords have 8 to 63 bytes (accented letters count double) or 64 hex digits.");
     return;
   }
   wifi_connect_hidden(h->ssid, h->sec, text);
@@ -286,9 +284,8 @@ static void hotspot_password_cb(const char *text, gpointer ud) {
   const char *ssid = ud;
   if (!text)
     return;
-  glong len = g_utf8_strlen(text, -1);
-  if (len < 8 || len > 63) {
-    app_log(LOG_WARN, "Hotspot passwords have 8 to 63 characters");
+  if (!nm_utils_wpa_psk_valid(text)) {
+    app_log(LOG_WARN, "Wi-Fi passwords have 8 to 63 bytes (accented letters count double) or 64 hex digits.");
     return;
   }
   wifi_hotspot_start(ssid, text);
@@ -599,6 +596,11 @@ static void edit_menu(Edit *ed, int sel_act) {
   for (int act = 0; act < E_SAVE_APPLY; act++) {
     if (act == G_MTU && !conn_has_mtu(ed->work))
       continue;
+    /* no IP rows for a family the profile doesn't have (bridge/bond ports may not);
+     * reading them through conn_ip() would add an empty setting that fails to save */
+    if (act >= G_COUNT && !(act_family(act) == AF_INET ? (void *)nm_connection_get_setting_ip4_config(ed->work)
+                                                        : (void *)nm_connection_get_setting_ip6_config(ed->work)))
+      continue;
     if (act == sel_act)
       sel = n;
     g_ptr_array_add(labels, row_label(ed, act));
@@ -630,15 +632,17 @@ static void edit_conn(NMRemoteConnection *rc) {
 
 enum { PE_KEY, PE_ENDPOINT, PE_ALLOWED, PE_KEEPALIVE, PE_STEPS };
 
+/* peers are referred to by public key: positions shift when peers change */
 typedef struct {
   char *uuid;
-  int idx; /* -1 = new */
+  char *key; /* peer being edited; NULL = new */
   int step;
   char *v[PE_STEPS];
 } PeerEdit;
 
 static void peer_edit_free(PeerEdit *e) {
   g_free(e->uuid);
+  g_free(e->key);
   for (int i = 0; i < PE_STEPS; i++)
     g_free(e->v[i]);
   g_free(e);
@@ -646,6 +650,18 @@ static void peer_edit_free(PeerEdit *e) {
 
 static NMSettingWireGuard *wg_of(NMRemoteConnection *rc) {
   return rc ? NM_SETTING_WIREGUARD(nm_connection_get_setting(NM_CONNECTION(rc), NM_TYPE_SETTING_WIREGUARD)) : NULL;
+}
+
+static NMWireGuardPeer *peer_by_key(NMSettingWireGuard *s, const char *key, int *pos) {
+  for (guint i = 0; s && key && i < nm_setting_wireguard_get_peers_len(s); i++) {
+    NMWireGuardPeer *p = nm_setting_wireguard_get_peer(s, i);
+    if (g_strcmp0(nm_wireguard_peer_get_public_key(p), key) == 0) {
+      if (pos)
+        *pos = (int)i;
+      return p;
+    }
+  }
+  return NULL;
 }
 
 static void peers_menu(const char *uuid);
@@ -669,7 +685,7 @@ static void peer_prompt_cb(const char *text, gpointer ud) {
   g_autoptr(GError) err = NULL;
   if (!rc) {
     app_log(LOG_WARN, "The connection was deleted meanwhile");
-  } else if (!wg_peer_set(rc, e->idx, &spec, &err)) {
+  } else if (!wg_peer_set(rc, e->key, &spec, &err)) {
     app_log(LOG_WARN, "%s", err->message);
     e->step = g_str_has_prefix(err->message, "Invalid endpoint") ? PE_ENDPOINT
             : g_str_has_prefix(err->message, "Invalid allowed") ? PE_ALLOWED
@@ -687,17 +703,22 @@ static void peer_ask(PeerEdit *e) {
     "Allowed IPs, comma separated. 0.0.0.0/0, ::/0 = all traffic through this peer.",
     "Persistent keepalive in seconds (25 behind NAT), 0 or empty = off:",
   };
-  g_autofree char *title = g_strdup_printf("%s peer (%d/%d)", e->idx < 0 ? "Add" : "Edit", e->step + 1, PE_STEPS);
+  g_autofree char *title = g_strdup_printf("%s peer (%d/%d)", e->key ? "Edit" : "Add", e->step + 1, PE_STEPS);
   ui_prompt(title, texts[e->step], e->v[e->step] ? e->v[e->step] : "", FALSE, NULL, peer_prompt_cb, e, NULL);
 }
 
-static void peer_edit(const char *uuid, int idx) {
+/* key NULL = add a peer */
+static void peer_edit(const char *uuid, const char *key) {
+  NMWireGuardPeer *p = key ? peer_by_key(wg_of(conn_find(uuid)), key, NULL) : NULL;
+  if (key && !p) {
+    app_log(LOG_WARN, "That peer was changed or removed meanwhile");
+    peers_menu(uuid);
+    return;
+  }
   PeerEdit *e = g_new0(PeerEdit, 1);
   e->uuid = g_strdup(uuid);
-  e->idx = idx;
-  NMSettingWireGuard *s = wg_of(conn_find(uuid));
-  if (s && idx >= 0) { /* start from the current values */
-    NMWireGuardPeer *p = nm_setting_wireguard_get_peer(s, idx);
+  e->key = g_strdup(key);
+  if (p) { /* start from the current values */
     GString *ips = g_string_new(NULL);
     for (guint j = 0; j < nm_wireguard_peer_get_allowed_ips_len(p); j++)
       g_string_append_printf(ips, "%s%s", j ? ", " : "", nm_wireguard_peer_get_allowed_ip(p, j, NULL));
@@ -713,18 +734,19 @@ static void peer_edit(const char *uuid, int idx) {
 
 typedef struct {
   char *uuid;
-  int idx;
+  char *key;
 } PeerRef;
 
 static void peer_ref_free(PeerRef *r) {
   g_free(r->uuid);
+  g_free(r->key);
   g_free(r);
 }
 
-static PeerRef *peer_ref(const char *uuid, int idx) {
+static PeerRef *peer_ref(const char *uuid, const char *key) {
   PeerRef *r = g_new0(PeerRef, 1);
   r->uuid = g_strdup(uuid);
-  r->idx = idx;
+  r->key = g_strdup(key);
   return r;
 }
 
@@ -732,7 +754,7 @@ static void peer_remove_cb(int idx, gpointer ud) {
   PeerRef *r = ud;
   NMRemoteConnection *rc = conn_find(r->uuid);
   g_autoptr(GError) err = NULL;
-  if (idx == 0 && rc && !wg_peer_remove(rc, r->idx, &err))
+  if (idx == 0 && rc && !wg_peer_remove(rc, r->key, &err))
     app_log(LOG_WARN, "%s", err->message);
   peers_menu(r->uuid);
 }
@@ -740,30 +762,38 @@ static void peer_remove_cb(int idx, gpointer ud) {
 static void peer_cb(int idx, gpointer ud) {
   PeerRef *r = ud;
   if (idx == 0) {
-    peer_edit(r->uuid, r->idx);
+    peer_edit(r->uuid, r->key);
   } else if (idx == 1) {
-    g_autofree char *msg = g_strdup_printf("Remove peer %d from this connection? It is applied right away.", r->idx + 1);
+    g_autofree char *msg = g_strdup_printf("Remove the peer %.8s… from this connection? It is applied right away.",
+                                           r->key);
     char *items[] = {"Remove", "Cancel", NULL};
-    ui_menu("Remove peer", msg, items, 1, NULL, peer_remove_cb, peer_ref(r->uuid, r->idx),
+    ui_menu("Remove peer", msg, items, 1, NULL, peer_remove_cb, peer_ref(r->uuid, r->key),
             (GDestroyNotify)peer_ref_free);
   } else {
     peers_menu(r->uuid);
   }
 }
 
+/* ud: GPtrArray of [uuid, key 1, key 2, …] in menu order; "Add peer…" is last */
 static void peers_cb(int idx, gpointer ud) {
-  const char *uuid = ud;
-  NMSettingWireGuard *s = wg_of(conn_find(uuid));
-  if (idx < 0 || !s)
+  GPtrArray *keys = ud;
+  const char *uuid = keys->pdata[0];
+  if (idx < 0)
     return;
-  if ((guint)idx == nm_setting_wireguard_get_peers_len(s)) {
-    peer_edit(uuid, -1);
+  if ((guint)idx + 1 >= keys->len) {
+    peer_edit(uuid, NULL);
+    return;
+  }
+  const char *key = keys->pdata[idx + 1];
+  int pos = 0;
+  if (!peer_by_key(wg_of(conn_find(uuid)), key, &pos)) {
+    app_log(LOG_WARN, "That peer was changed or removed meanwhile");
+    peers_menu(uuid);
     return;
   }
   char *items[] = {"Edit…", "Remove…", NULL};
-  g_autofree char *title = g_strdup_printf("Peer %d", idx + 1);
-  ui_menu(title, nm_wireguard_peer_get_public_key(nm_setting_wireguard_get_peer(s, idx)), items, 0, NULL, peer_cb,
-          peer_ref(uuid, idx), (GDestroyNotify)peer_ref_free);
+  g_autofree char *title = g_strdup_printf("Peer %d", pos + 1);
+  ui_menu(title, key, items, 0, NULL, peer_cb, peer_ref(uuid, key), (GDestroyNotify)peer_ref_free);
 }
 
 static void peers_menu(const char *uuid) {
@@ -774,17 +804,20 @@ static void peers_menu(const char *uuid) {
     return;
   }
   GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
+  GPtrArray *keys = g_ptr_array_new_with_free_func(g_free); /* uuid, then a key per row */
+  g_ptr_array_add(keys, g_strdup(uuid));
   for (guint i = 0; i < nm_setting_wireguard_get_peers_len(s); i++) {
     NMWireGuardPeer *p = nm_setting_wireguard_get_peer(s, i);
     const char *ep = nm_wireguard_peer_get_endpoint(p);
+    g_ptr_array_add(keys, g_strdup(nm_wireguard_peer_get_public_key(p)));
     g_ptr_array_add(labels, g_strdup_printf("Peer %u  %.8s…  %s", i + 1, nm_wireguard_peer_get_public_key(p),
                                             ep ? ep : "(no endpoint)"));
   }
   g_ptr_array_add(labels, g_strdup("Add peer…"));
   g_ptr_array_add(labels, NULL);
   g_autofree char *title = g_strdup_printf("Peers of %s", nm_connection_get_id(NM_CONNECTION(rc)));
-  ui_menu(title, "Changes are saved and applied right away.", (char **)labels->pdata, 0, NULL, peers_cb,
-          g_strdup(uuid), g_free);
+  ui_menu(title, "Changes are saved and applied right away.", (char **)labels->pdata, 0, NULL, peers_cb, keys,
+          (GDestroyNotify)g_ptr_array_unref);
   g_ptr_array_unref(labels);
 }
 
@@ -836,7 +869,7 @@ static void act_menu_cb(int idx, gpointer ud) {
     }
     return;
   }
-  if (m->view == V_DEVICES) {
+  if (m->view == V_DEVICES || m->view == V_TRAFFIC) { /* Traffic lists devices too */
     NMDevice *d = net_device(m->key);
     if (d && m->acts[idx] == A_CONNECT)
       connect_dev(d);
@@ -881,7 +914,7 @@ static void item_menu(const char *key) {
       items[n] = "Delete…";
       m->acts[n++] = A_DELETE;
     }
-  } else if (m->view == V_DEVICES) {
+  } else if (m->view == V_DEVICES || m->view == V_TRAFFIC) {
     NMDevice *d = net_device(key);
     NMDeviceState s = d ? nm_device_get_state(d) : NM_DEVICE_STATE_UNKNOWN;
     text = d ? net_dev_state(d) : NULL;
@@ -1222,7 +1255,7 @@ static void handle_key(const ncinput *ni) {
     }
     return;
   }
-  if (ui_view() == V_DEVICES) {
+  if (ui_view() == V_DEVICES || ui_view() == V_TRAFFIC) {
     NMDevice *d = net_device(key);
     if (d && k == 'c')
       connect_dev(d);

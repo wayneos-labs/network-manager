@@ -8,6 +8,8 @@ typedef struct {
   DiagRun pub;
   GCancellable *cancel;
   GSubprocess *proc; /* ping / mtr */
+  gboolean eof, exited, exit_ok; /* ping / mtr: summarize once both output and process are done */
+  char *exit_msg;
   int pending;       /* outstanding async parts (DNS, public IP) */
   gint64 started;
 } Run;
@@ -55,12 +57,12 @@ static char *match1(const char *text, const char *re) {
   return g_regex_match(rx, text, 0, &m) ? g_match_info_fetch(m, 1) : NULL;
 }
 
-static void proc_done(GObject *src, GAsyncResult *res, gpointer ud) {
-  Run *r = ud;
-  g_autoptr(GError) err = NULL;
-  gboolean ok = g_subprocess_wait_check_finish(G_SUBPROCESS(src), res, &err);
-  if (G_SUBPROCESS(src) != r->proc)
-    return; /* stopped or restarted: that run is already finished */
+/* the exit and the last output lines arrive in either order: ping and mtr
+ * print their statistics / table right before exiting */
+static void proc_check(Run *r) {
+  if (!r->eof || !r->exited || r->pub.state != DS_RUNNING)
+    return;
+  gboolean ok = r->exit_ok;
   const char *text = r->pub.out->str;
   if (r == &runs[D_PING]) {
     g_autofree char *loss = match1(text, "(\\d+(?:\\.\\d+)?)% packet loss");
@@ -84,8 +86,21 @@ static void proc_done(GObject *src, GAsyncResult *res, gpointer ud) {
     }
     g_autofree char *s = hops ? g_strdup_printf("%d hops · last avg %s ms · %s%% loss", hops, avg, loss)
                               : g_strdup("no hops");
-    finish(r, ok && hops ? DS_OK : DS_FAIL, ok ? s : err->message);
+    finish(r, ok && hops ? DS_OK : DS_FAIL, ok || !r->exit_msg ? s : r->exit_msg);
   }
+}
+
+static void proc_done(GObject *src, GAsyncResult *res, gpointer ud) {
+  Run *r = ud;
+  g_autoptr(GError) err = NULL;
+  gboolean ok = g_subprocess_wait_check_finish(G_SUBPROCESS(src), res, &err);
+  if (G_SUBPROCESS(src) != r->proc)
+    return; /* stopped or restarted: that run is already finished */
+  r->exited = TRUE;
+  r->exit_ok = ok;
+  g_free(r->exit_msg);
+  r->exit_msg = err ? g_strdup(err->message) : NULL;
+  proc_check(r);
 }
 
 static void read_line(GDataInputStream *in, Run *r);
@@ -97,6 +112,10 @@ static void line_cb(GObject *src, GAsyncResult *res, gpointer ud) {
   g_autofree char *line = g_data_input_stream_read_line_finish_utf8(in, res, NULL, &err);
   if (!line || cancelled(err)) {
     g_object_unref(in);
+    if (!cancelled(err)) { /* end of output (or a read error): this run's reader is done */
+      r->eof = TRUE;
+      proc_check(r);
+    }
     return;
   }
   out(r, "%s", line);
@@ -121,6 +140,7 @@ static void spawn(Run *r, const char *const *argv) {
     finish(r, DS_FAIL, err->message);
     return;
   }
+  r->eof = r->exited = FALSE;
   GDataInputStream *in = g_data_input_stream_new(g_subprocess_get_stdout_pipe(r->proc));
   read_line(in, r);
   g_subprocess_wait_check_async(r->proc, NULL, proc_done, r);
@@ -131,9 +151,10 @@ static void spawn(Run *r, const char *const *argv) {
 static void part_done(Run *r) {
   if (--r->pending > 0)
     return;
-  /* count result lines (indented) */
-  int n = 0;
-  for (const char *p = r->pub.out->str; (p = strstr(p, "\n  ")); p++)
+  /* count result lines (indented); the first may start the output */
+  const char *str = r->pub.out->str;
+  int n = g_str_has_prefix(str, "  ");
+  for (const char *p = str; (p = strstr(p, "\n  ")); p++)
     n++;
   g_autofree char *s = g_strdup_printf("%d records · %.0f ms", n, ms_since(r));
   finish(r, n ? DS_OK : DS_FAIL, n ? s : "nothing found");
@@ -387,6 +408,8 @@ void diag_stop(DiagTool t) {
 void diag_run(DiagTool t, const char *target) {
   Run *r = &runs[t];
   diag_stop(t);
+  if (r->cancel) /* finished runs may still have a reader or curl going: cut them off */
+    g_cancellable_cancel(r->cancel);
   g_clear_object(&r->cancel);
   r->cancel = g_cancellable_new();
   g_free(r->pub.target);

@@ -17,7 +17,6 @@ typedef struct {
 void wg_refresh(const char *iface);
 const WgPeer *wg_peer(const char *iface, const char *pubkey); /* NULL = unknown */
 const char *wg_status(void); /* why per-peer data is missing, or NULL */
-gboolean wg_iface_bytes(const char *iface, guint64 *rx, guint64 *tx); /* from sysfs, no root */
 
 /* id of the connection using this interface name, or NULL */
 const char *wg_ifname_owner(const char *ifname);
@@ -40,5 +39,6 @@ const char *wg_own_pubkey(NMRemoteConnection *rc);
 typedef struct {
   const char *public_key, *endpoint, *allowed_ips, *keepalive; /* endpoint/keepalive may be empty */
 } WgPeerSpec;
-gboolean wg_peer_set(NMRemoteConnection *rc, int idx, const WgPeerSpec *spec, GError **err); /* idx -1 = add */
-gboolean wg_peer_remove(NMRemoteConnection *rc, guint idx, GError **err);
+/* peers are identified by public key: positions shift when peers change */
+gboolean wg_peer_set(NMRemoteConnection *rc, const char *key, const WgPeerSpec *spec, GError **err); /* key NULL = add */
+gboolean wg_peer_remove(NMRemoteConnection *rc, const char *key, GError **err);

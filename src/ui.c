@@ -269,7 +269,7 @@ static gint dev_cmp(gconstpointer a, gconstpointer b) {
 }
 
 /* items of the current view: NMDevice* / NMRemoteConnection* (borrowed) or NetAp* (owned) */
-static GPtrArray *visible(void) {
+static GPtrArray *build_visible(void) {
   g_autofree char *needle = search ? g_utf8_casefold(search, -1) : NULL;
   if (view == V_LAN) {
     GPtrArray *out = g_ptr_array_new();
@@ -312,6 +312,14 @@ static GPtrArray *visible(void) {
       g_ptr_array_add(out, all->pdata[i]);
   g_ptr_array_sort(out, dev_cmp);
   return out;
+}
+
+/* built once per frame: list, selection and details all need it, and the
+ * Wi-Fi list (APs × saved connections) is not cheap */
+static GPtrArray *frame_list;
+
+static GPtrArray *visible(void) {
+  return frame_list ? g_ptr_array_ref(frame_list) : build_visible();
 }
 
 static const char *item_key(gpointer item) {
@@ -830,9 +838,9 @@ static void wg_rows(Cursor *c, NMRemoteConnection *rc, gboolean active) {
   g_autofree char *port = nm_setting_wireguard_get_listen_port(s)
                               ? g_strdup_printf("%u", nm_setting_wireguard_get_listen_port(s)) : g_strdup("random");
   kv(c, "Listen port", C_SUB, port);
-  guint64 rx, tx;
-  if (active && wg_iface_bytes(iface, &rx, &tx)) {
-    g_autofree char *t = traffic(rx, tx);
+  const Traffic *tr = active ? traffic_get(iface) : NULL; /* sampled every second anyway */
+  if (tr) {
+    g_autofree char *t = traffic(tr->rx_total, tr->tx_total);
     kv(c, "Transfer", C_TEXT, t);
   }
   if (active)
@@ -1026,7 +1034,11 @@ static void draw_details(int y, int x, int h, int w) {
   box(y, x, h, w, C_BORDER, C_BG, " Details ", C_BLUE);
   const char *key = ui_selected_key();
   NMDevice *d = view == V_DEVICES || view == V_TRAFFIC ? net_device(key) : NULL;
-  g_autoptr(NetAp) a = view == V_WIFI ? wifi_find(key) : NULL;
+  g_autoptr(GPtrArray) list = visible();
+  NetAp *a = NULL; /* borrowed from list */
+  for (guint i = 0; view == V_WIFI && key && i < list->len; i++)
+    if (g_str_equal(((NetAp *)list->pdata[i])->ssid, key))
+      a = list->pdata[i];
   NMRemoteConnection *rc = view == V_CONNECTIONS ? conn_find(key) : NULL;
   LanHost *lh = view == V_LAN ? lan_host(key) : NULL;
   const DiagRun *dr = NULL;
@@ -1146,7 +1158,9 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
   [V_TRAFFIC] = {
-    {{"↑↓", "select", 0},          {"⇥", "view", NCKEY_TAB}},
+    {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
+    {{"c", "connect", 'c'},        {"d", "disconnect", 'd'}},
+    {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1588,8 +1602,10 @@ void ui_render(void) {
   int left_w = CLAMP((int)cols * 11 / 20, 44, (int)cols - 38);
 
   draw_header(cols);
+  frame_list = build_visible();
   draw_list(1, 0, main_h, left_w);
   draw_details(1, left_w, main_h, cols - left_w);
+  g_clear_pointer(&frame_list, g_ptr_array_unref);
   draw_log(1 + main_h, 0, log_h, cols);
   draw_footer(rows - FOOTER_ROWS, cols);
   if (ui_modal_active()) {
