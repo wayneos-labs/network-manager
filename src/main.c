@@ -999,7 +999,7 @@ static void show_help(void) {
           "WireGuard handshakes need root: allow `/usr/bin/wg show` in sudoers (NOPASSWD), then enable in o\n"
           "Traffic: live download/upload per interface, last 2 min graph, session and since-up totals\n"
           "Diagnostics: ⏎ run  r  again  x  stop — ping (latency graph), mtr, DNS, port, captive portal, public IP\n"
-          "LAN: s  scan (UDP probe + ARP table, no root)  i  interface  p  ports of a host (nmap -F)\n"
+          "LAN: s  scan (UDP probe + ARP table, no root)  i  interface  n  ports of a host (nmap -F)\n"
           "w  Wi-Fi on/off    1-6  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
@@ -1226,7 +1226,7 @@ static void handle_key(const ncinput *ni) {
     LanHost *h = lan_host(key);
     if (h && (k == NCKEY_ENTER || k == '\n' || k == '\r' || k == ' '))
       lan_menu(h);
-    else if (h && k == 'p')
+    else if (h && k == 'n')
       lan_portscan(h->ip);
     return;
   }

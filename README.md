@@ -142,7 +142,7 @@ The extension finds the terminal window by its title ("Network Manager"), which 
 | `Enter` / `Space` | Menu: scan ports, ping, traceroute |
 | `s` | Scan again |
 | `i` | Pick the interface / network to scan |
-| `p` | Scan the host's 100 most common ports (`nmap -F`) |
+| `n` | Scan the host's 100 most common ports (`nmap -F`) |
 
 ### Menus and prompts
 

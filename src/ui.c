@@ -29,6 +29,8 @@
 #define C_TEAL   0x94e2d5
 #define C_PEACH  0xfab387
 #define C_HOVER  0x3a3c50
+#define C_QR_DARK  0x000000  /* QR codes: real black on white, never theme colors */
+#define C_QR_LIGHT 0xffffff
 
 static struct notcurses *nc;
 static struct ncplane *P;
@@ -1018,7 +1020,7 @@ static void lan_details(Cursor *c, LanHost *h) {
       if (**l)
         put(c->y++, c->x + 1, c->w - 1, g_str_has_prefix(*l, "PORT") ? C_DIM : C_TEXT, *l);
   } else {
-    kv(c, "", C_DIM, lan_can_portscan() ? "p: scan the 100 most common ports (nmap)" : "install nmap for port scans");
+    kv(c, "", C_DIM, lan_can_portscan() ? "n: scan the 100 most common ports (nmap)" : "install nmap for port scans");
   }
 }
 
@@ -1191,7 +1193,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
   [V_LAN] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"s", "scan", 's'},           {"i", "interface", 'i'}},
-    {{"p", "ports (nmap)", 'p'},   {"⇥", "view", NCKEY_TAB}},
+    {{"n", "ports (nmap)", 'n'},   {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1321,8 +1323,8 @@ static void draw_modal(Modal *m, int rows, int cols) {
         gboolean top = m->qr->dark[2 * r * n + c];
         gboolean bottom = 2 * r + 1 < n && m->qr->dark[(2 * r + 1) * n + c];
         /* real black on white, not theme colors: cameras need the contrast */
-        ncplane_set_fg_rgb(P, top ? 0x000000 : 0xffffff);
-        ncplane_set_bg_rgb(P, bottom ? 0x000000 : 0xffffff);
+        ncplane_set_fg_rgb(P, top ? C_QR_DARK : C_QR_LIGHT);
+        ncplane_set_bg_rgb(P, bottom ? C_QR_DARK : C_QR_LIGHT);
         ncplane_putstr_yx(P, yy, qx + c, "▀");
       }
     bg(C_SURF);
