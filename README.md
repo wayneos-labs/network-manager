@@ -6,13 +6,13 @@ Interactive terminal network manager for Ubuntu. Talks to NetworkManager through
 
 - **Six views** (`Tab`, `Shift+Tab`, `1`–`6` or click a header tab): Devices, Wi-Fi, Connections, Traffic, Diagnostics, LAN. Lists update live; active items are marked `●` and sorted first.
 - **Devices**: every NetworkManager device with state, the reason for it ("Device is now managed", "Secrets were required, but not provided", …), connection, driver, firmware, MAC, MTU, link speed and IPv4/IPv6 addresses, gateway and DNS. Connect (`c`) and disconnect (`d`).
-- **Wi-Fi**: networks grouped by name (strongest access point shown) with signal bars, band, security and saved state. Connect (`c`) — new secured networks ask for the password, later requests from NetworkManager (e.g. a wrong password) are answered by the built-in secret agent in the same window. Disconnect (`d`), forget (`f`), hidden networks (`h`), Wi-Fi on/off (`w`), rescan (`s`).
+- **Wi-Fi**: networks grouped by name (strongest access point shown) with signal bars, band, security and saved state. Connect (`c`) — new secured networks ask for the password, later requests from NetworkManager (e.g. a wrong password) are answered by the built-in secret agent in the same window. Disconnect (`d`), forget (`f`), hidden networks (`h`), Wi-Fi on/off (`w`, or click "Wi-Fi on/off" in the header), rescan (`s`).
 - **Hotspot** (`H`): share this machine's connection as a WPA2 access point; name and a random password are proposed. Saved as connection "Hotspot", the same one GNOME Settings and `nmcli` use. While it runs, `H` stops it or shows name, password and QR code.
 - **QR share** (`S`): show a saved or open Wi-Fi network (or the hotspot) as a QR code that phone cameras join directly.
 - **Connections**: all saved connections (Ethernet, Wi-Fi, WireGuard, VPN, bridges, …) with type, state, device, autoconnect, file and IP settings. Activate (`c`), deactivate (`d`), delete (`X`).
 - **Editor** (`e`): autoconnect, autoconnect priority, metered, MTU, and per IPv4/IPv6: method (auto/manual/link-local/shared/disabled, …), addresses, gateway, routes (`dest/prefix [via gw] [metric n]`), DNS servers, search domains, ignore automatic DNS. Changes go to a copy; *Save and apply now* applies them without reconnecting where NetworkManager allows it.
 - **WireGuard**: create a connection with a fresh key pair (`W`; shows this side's public key), import a `wg-quick` `.conf` (`I`), add/edit/remove peers (`p`). Details show peers, endpoints, allowed IPs and interface traffic; handshakes and per-peer traffic optionally (see [WireGuard handshakes](#wireguard-handshakes)). New and imported connections start with autoconnect off.
-- **Traffic**: download/upload rate per interface with a 12 s sparkline; the details show two-minute graphs, peak, session and since-up totals.
+- **Traffic**: download/upload rate per interface with a 24 s braille sparkline; the details show two-minute braille graphs, peak, session and since-up totals.
 - **Diagnostics**: ping with latency graph (30 packets, lost ones marked `×`), traceroute (`mtr`), DNS lookup (A/AAAA, MX, NS, TXT, reverse), TCP port check, connectivity / captive-portal check (NetworkManager's own check), public IP and location. Output streams into the details panel.
 - **LAN scan**: hosts on the local subnet with name, MAC and vendor, this machine and the gateway marked, phones with private addresses shown as "randomized MAC"; no root needed. Port scan of a host with `nmap -F`, or jump to ping/traceroute for it.
 - **Captive portals** are noticed: logged, shown in the header, and explained by the connectivity check.
@@ -50,7 +50,7 @@ Use a terminal of at least 72×20 with UTF-8 and true color for the intended loo
 
 See [Keyboard shortcuts](#keyboard-shortcuts) for the full list; `?` shows them inside the app.
 
-**Mouse**: click selects, right-click opens the item menu. Footer shortcuts and the view tabs in the header are clickable; clickable elements highlight on hover. In menus, hovering selects and clicking chooses; clicking outside closes. Use Shift+drag to select text.
+**Mouse**: click selects, right-click opens the item menu. Footer shortcuts, the view tabs and "Wi-Fi on/off" in the header are clickable; clickable elements highlight on hover. In menus, hovering selects and clicking chooses; clicking outside closes. Use Shift+drag to select text.
 
 Changing connections needs no `sudo`: NetworkManager allows the logged-in desktop user (polkit).
 

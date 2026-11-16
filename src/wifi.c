@@ -148,10 +148,6 @@ const char *wifi_sec_str(NMAccessPoint *ap) {
   }
 }
 
-const char *wifi_bars(guint8 s) {
-  return s >= 80 ? "▂▄▆█" : s >= 55 ? "▂▄▆ " : s >= 30 ? "▂▄  " : s >= 5 ? "▂   " : "    ";
-}
-
 /* ---------- actions ---------- */
 
 static void set_enabled_cb(GObject *src, GAsyncResult *res, gpointer ud) {

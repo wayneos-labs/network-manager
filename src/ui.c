@@ -27,6 +27,7 @@
 #define C_RED    0xf38ba8
 #define C_MAUVE  0xcba6f7
 #define C_TEAL   0x94e2d5
+#define C_PEACH  0xfab387
 #define C_HOVER  0x3a3c50
 
 static struct notcurses *nc;
@@ -208,6 +209,33 @@ static void graph(int y, int x, int h, int w, const double *v, int n, double max
   }
 }
 
+/* Braille graph like bluetooth-manager's sparkline: two samples per cell,
+ * 4 dot rows per cell filled from the bottom, h cells high. Shows the last
+ * 2*w of n values (newest right); zero leaves the cell empty. */
+static void braille_graph(int y, int x, int h, int w, const double *v, int n, double max, uint32_t col) {
+  static const unsigned left[] = {0, 0x40, 0x44, 0x46, 0x47};  /* dots 7,3,2,1 */
+  static const unsigned right[] = {0, 0x80, 0xa0, 0xb0, 0xb8}; /* dots 8,6,5,4 */
+  int first = n - 2 * w; /* sample shown in the left half of cell 0 */
+  for (int cx = 0; cx < w; cx++) {
+    int lv[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+      int i = first + 2 * cx + k;
+      if (i < 0 || i >= n || v[i] <= 0)
+        continue;
+      lv[k] = MAX(1, (int)(v[i] / max * h * 4 + 0.5)); /* something, however little */
+    }
+    for (int r = 0; r < h; r++) {
+      int base = (h - 1 - r) * 4; /* dot levels below this row */
+      unsigned bits = left[CLAMP(lv[0] - base, 0, 4)] | right[CLAMP(lv[1] - base, 0, 4)];
+      if (!bits)
+        continue;
+      char buf[8];
+      buf[g_unichar_to_utf8(0x2800 + bits, buf)] = 0;
+      put(y + r, x + cx, 1, col, buf);
+    }
+  }
+}
+
 static double series_max(const double *v, int n, int last, double floor) {
   double m = floor;
   for (int i = MAX(0, n - last); i < n; i++)
@@ -233,8 +261,16 @@ static uint32_t state_color(NMDevice *d) {
   return s == NM_DEVICE_STATE_DISCONNECTED ? C_SUB : C_DIM;
 }
 
+/* signal strength like bluetooth-manager: four ━ cells, color by strength */
 static uint32_t signal_color(guint8 s) {
-  return s >= 55 ? C_GREEN : s >= 30 ? C_YELLOW : C_RED;
+  return s >= 60 ? C_GREEN : s >= 45 ? C_YELLOW : s >= 30 ? C_PEACH : C_RED;
+}
+
+static int signal_bars(int y, int x, guint8 s) {
+  int level = s >= 75 ? 4 : s >= 55 ? 3 : s >= 30 ? 2 : s > 0 ? 1 : 0;
+  for (int i = 0; i < 4; i++)
+    put(y, x + i, 1, i < level ? signal_color(s) : C_BORDER, "━");
+  return 4;
 }
 
 static const char *band(guint32 mhz) {
@@ -450,7 +486,7 @@ static void draw_ap_row(int y, int x, int w, NetAp *a, gboolean sel) {
 
   int rx = x + w - right;
   guint8 s = nm_access_point_get_strength(a->ap);
-  put(y, rx, 4, signal_color(s), wifi_bars(s));
+  signal_bars(y, rx, s);
   putf(y, rx + 5, right - 6, C_SUB, "%3u%%  %-4s  %s", s, band(nm_access_point_get_frequency(a->ap)),
        wifi_sec_str(a->ap));
 }
@@ -527,8 +563,8 @@ static void draw_traffic_row(int y, int x, int w, NMDevice *d, gboolean sel) {
   double both[TRAFFIC_SAMPLES];
   for (int i = 0; i < TRAFFIC_SAMPLES; i++)
     both[i] = t->rx[i] + t->tx[i];
-  graph(y, x + w - SPARK_W - 1, 1, SPARK_W, both, TRAFFIC_SAMPLES, series_max(both, TRAFFIC_SAMPLES, SPARK_W, 1024),
-        C_TEAL);
+  braille_graph(y, x + w - SPARK_W - 1, 1, SPARK_W, both, TRAFFIC_SAMPLES,
+                series_max(both, TRAFFIC_SAMPLES, 2 * SPARK_W, 1024), C_TEAL);
 }
 
 static void draw_lan_row(int y, int x, int w, LanHost *h, gboolean sel) {
@@ -623,7 +659,7 @@ static void draw_list(int y, int x, int h, int w) {
                                    : view == V_DIAG ? "   Tool" : view == V_LAN ? "   Address" : "   Interface");
   if (view == V_TRAFFIC) {
     int right = MIN((w - 2) * 2 / 3, 2 * 12 + 4 + SPARK_W + 1);
-    put(y + 1, x + w - 1 - right, right, C_DIM, "Download     Upload       Last 12 s");
+    put(y + 1, x + w - 1 - right, right, C_DIM, "Download     Upload       Last 24 s");
   }
   if (view != V_TRAFFIC)
     put(y + 1, x + w - 1 - MIN((w - 2) / 2, wifi ? SIGNAL_W : STATE_W), STATE_W, C_DIM,
@@ -771,7 +807,7 @@ static void ap_details(Cursor *c, NetAp *a) {
   guint8 s = nm_access_point_get_strength(ap);
   if (row_ok(c)) {
     put(c->y, c->x + 1, 12, C_SUB, "Signal");
-    put(c->y, c->x + 14, 4, signal_color(s), wifi_bars(s));
+    signal_bars(c->y, c->x + 14, s);
     putf(c->y++, c->x + 19, c->w - 19, C_TEXT, "%u%%", s);
   }
 
@@ -922,11 +958,11 @@ static void traffic_graph(Cursor *c, const char *title, const double *ring, int 
   int h = MIN(4, c->bottom - c->y);
   if (h <= 0)
     return;
-  int w = MIN(c->w - 1, TRAFFIC_SAMPLES);
-  double max = series_max(ring, TRAFFIC_SAMPLES, w, 1024);
+  int w = MIN(c->w - 1, TRAFFIC_SAMPLES / 2); /* two seconds per cell */
+  double max = series_max(ring, TRAFFIC_SAMPLES, 2 * w, 1024);
   g_autofree char *scale = traffic_rate(max);
   put(c->y, c->x + 1 + w - text_w(scale), text_w(scale), C_DIM, scale); /* top of the scale */
-  graph(c->y, c->x + 1, h, w, ring, n ? TRAFFIC_SAMPLES : 0, max, col);
+  braille_graph(c->y, c->x + 1, h, w, ring, n ? TRAFFIC_SAMPLES : 0, max, col);
   c->y += h;
 }
 
@@ -941,7 +977,7 @@ static void traffic_details(Cursor *c, NMDevice *d) {
     kv(c, "Traffic", C_DIM, "no counters for this interface");
     return;
   }
-  g_autofree char *win = g_strdup_printf("graph: last %d s, newest right", MIN(c->w - 1, TRAFFIC_SAMPLES));
+  g_autofree char *win = g_strdup_printf("graph: last %d s, newest right", 2 * MIN(c->w - 1, TRAFFIC_SAMPLES / 2));
   kv(c, "", C_DIM, win);
   traffic_graph(c, "↓ Download", t->rx, t->n, t->rx_peak, t->rx_session, t->rx_total, C_GREEN);
   traffic_graph(c, "↑ Upload", t->tx, t->n, t->tx_peak, t->tx_session, t->tx_total, C_BLUE);
@@ -1087,6 +1123,7 @@ static void draw_header(int cols) {
   g_autofree char *clock = g_date_time_format(now, "%H:%M:%S ");
   NMClient *cl = net_client();
   g_autofree char *status = NULL;
+  g_autofree char *wifi = NULL; /* " Wi-Fi on " — clickable, toggles the radio */
   uint32_t col = C_RED;
   if (!cl) {
     status = g_strdup("○ connecting…   ");
@@ -1099,12 +1136,17 @@ static void draw_header(int cols) {
     gboolean portal = nm_client_get_connectivity(cl) == NM_CONNECTIVITY_PORTAL;
     if (portal)
       col = C_YELLOW;
-    status = g_strdup_printf("● %s%s · Wi-Fi %s   ", net_nm_state(s), portal ? " · captive portal" : "",
-                             wifi_enabled() ? "on" : "off");
+    if (wifi_have_device())
+      wifi = g_strdup_printf(" Wi-Fi %s ", wifi_enabled() ? "on" : "off");
+    status = g_strdup_printf("● %s%s%s", net_nm_state(s), portal ? " · captive portal" : "", wifi ? " ·" : "");
   }
-  int sw = text_w(status), rw = text_w(clock);
-  if (x + sw + rw < cols)
-    put(0, cols - rw - sw, sw, col, status);
+  int sw = text_w(status), ww = wifi ? text_w(wifi) : 0, rw = text_w(clock), gap = 2;
+  if (x + sw + ww + gap + rw < cols) {
+    int sx = cols - rw - gap - ww - sw;
+    put(0, sx, sw, col, status);
+    if (wifi)
+      put_link(0, sx + sw, ww, wifi_enabled() ? C_TEXT : C_DIM, C_SURF, wifi, 'w');
+  }
   if (x + rw < cols)
     put(0, cols - rw, rw, C_SUB, clock);
 }

@@ -24,7 +24,6 @@ gint64 wifi_scan_age(void); /* seconds since the newest scan, -1 = never */
 
 NetSec wifi_sec(NMAccessPoint *ap);
 const char *wifi_sec_str(NMAccessPoint *ap);
-const char *wifi_bars(guint8 strength); /* ▂▄▆█ with unlit bars as spaces */
 
 void wifi_set_enabled(gboolean on);
 void wifi_scan(void);
