@@ -3,6 +3,7 @@
 #include "agent.h"
 #include "conn.h"
 #include "diag.h"
+#include "lan.h"
 #include "nm.h"
 #include "qr.h"
 #include "traffic.h"
@@ -964,7 +965,8 @@ static void show_help(void) {
           "WireGuard handshakes need root: allow `/usr/bin/wg show` in sudoers (NOPASSWD), then enable in o\n"
           "Traffic: live download/upload per interface, last 2 min graph, session and since-up totals\n"
           "Diagnostics: ⏎ run  r  again  x  stop — ping (latency graph), mtr, DNS, port, captive portal, public IP\n"
-          "w  Wi-Fi on/off    1-5  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
+          "LAN: s  scan (UDP probe + ARP table, no root)  i  interface  p  ports of a host (nmap -F)\n"
+          "w  Wi-Fi on/off    1-6  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
           "Mouse: click selects, right-click opens the menu. Header and footer are clickable.\n"
@@ -1074,6 +1076,54 @@ static void diag_start(int t, gboolean ask) {
   }
 }
 
+/* ---------- LAN ---------- */
+
+static void lan_iface_cb(int idx, gpointer ud) {
+  GPtrArray *names = ud;
+  if (idx >= 0 && (guint)idx < names->len)
+    lan_scan(names->pdata[idx]);
+}
+
+static void lan_iface_menu(void) {
+  GPtrArray *names = lan_ifaces();
+  if (!names->len) {
+    app_log(LOG_INFO, "No interface with an IPv4 address");
+    g_ptr_array_unref(names);
+    return;
+  }
+  int sel = 0;
+  for (guint i = 0; i < names->len; i++)
+    if (g_strcmp0(names->pdata[i], lan_iface()) == 0)
+      sel = i;
+  g_ptr_array_add(names, NULL); /* NULL-terminated for the menu, still owned by names */
+  ui_menu("Scan which network?", "Interfaces with an IPv4 address:", (char **)names->pdata, sel, NULL, lan_iface_cb,
+          names, (GDestroyNotify)g_ptr_array_unref);
+}
+
+/* runs a diagnostic on a host and shows it */
+static void diag_host(DiagTool t, const char *ip) {
+  diag_run(t, ip);
+  ui_set_view(V_DIAG);
+  ui_select_key(V_DIAG, diag_get(t)->name);
+}
+
+enum { L_PORTS, L_PING, L_MTR };
+
+static void lan_menu_cb(int idx, gpointer ud) {
+  const char *ip = ud;
+  if (idx == L_PORTS)
+    lan_portscan(ip);
+  else if (idx == L_PING)
+    diag_host(D_PING, ip);
+  else if (idx == L_MTR)
+    diag_host(D_MTR, ip);
+}
+
+static void lan_menu(LanHost *h) {
+  char *items[] = {lan_can_portscan() ? "Scan ports (nmap -F)" : "Scan ports (needs nmap)", "Ping", "Traceroute", NULL};
+  ui_menu(h->ip, h->name ? h->name : h->vendor, items, 0, NULL, lan_menu_cb, g_strdup(h->ip), g_free);
+}
+
 static void import_cb(const char *text, gpointer ud) {
   (void)ud;
   if (text && *text)
@@ -1084,6 +1134,8 @@ static void set_view(int v) {
   ui_set_view(v);
   if (ui_view() == V_WIFI)
     wifi_scan(); /* fresh list when looking at it */
+  else if (ui_view() == V_LAN && !lan_hosts() && !lan_scanning())
+    lan_scan(NULL); /* first visit */
 }
 
 static void handle_key(const ncinput *ni) {
@@ -1101,10 +1153,15 @@ static void handle_key(const ncinput *ni) {
   case NCKEY_HOME: case 'g': ui_move(-100000); return;
   case NCKEY_END: case 'G': ui_move(100000); return;
   case NCKEY_TAB: set_view(ui_view() + (ncinput_shift_p(ni) ? -1 : 1)); return;
-  case '1': case '2': case '3': case '4': case '5': set_view(k - '1'); return;
+  case '1': case '2': case '3': case '4': case '5': case '6': set_view(k - '1'); return;
   case 'o': settings_menu(0); return;
   case 'w': wifi_set_enabled(!wifi_enabled()); return;
-  case 's': wifi_scan(); return;
+  case 's':
+    if (ui_view() == V_LAN)
+      lan_scan(lan_iface());
+    else
+      wifi_scan();
+    return;
   case 'h': hidden_connect(); return;
   case 'H': hotspot(); return;
   case '/': ui_prompt("Search", "Filter by name, type or connection:", "", FALSE, NULL, search_cb, NULL, NULL); return;
@@ -1121,9 +1178,21 @@ static void handle_key(const ncinput *ni) {
               FALSE, NULL, import_cb, NULL, NULL);
     return;
   }
+  if (k == 'i' && ui_view() == V_LAN) {
+    lan_iface_menu();
+    return;
+  }
   const char *key = ui_selected_key();
   if (!key)
     return;
+  if (ui_view() == V_LAN) {
+    LanHost *h = lan_host(key);
+    if (h && (k == NCKEY_ENTER || k == '\n' || k == '\r' || k == ' '))
+      lan_menu(h);
+    else if (h && k == 'p')
+      lan_portscan(h->ip);
+    return;
+  }
   if (ui_view() == V_DIAG) {
     int t = diag_tool(key);
     if (t < 0)

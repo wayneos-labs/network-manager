@@ -40,7 +40,8 @@ Done:
 - `traffic.c` samples `/sys/class/net/*/statistics/{rx,tx}_bytes` every second in the TUI: 120 s rings (bytes/s), peak, session totals (counter going down = interface recreated), since-up = kernel counters. Traffic view (`4`): rates + 12 s sparkline per device (`nm_device_get_ip_iface`), details = 4-row graphs. No per-day totals yet (would need persistence shared with the tray)
 - `ui.c` `graph()`: multi-row bar graph with ▁…█ (8 levels per cell), negative value = red ×; used by traffic and ping
 - `diag.c` Diagnostics (`5`): ping (`-c 30 -i 0.5 -O -n -W 2 --`; reply times → `values` for the latency graph, "no answer yet" = lost), mtr (`--report --report-wide --show-ips -c 5 --`, ~10 s), DNS via GResolver (A/AAAA, MX, NS, TXT; PTR for addresses), TCP port check via GSocketClient (5 s), connectivity / captive portal via `nm_client_check_connectivity_async` (NM's check URI; also logged + shown in the header when NM's own checks see a portal), public IP via curl (api.ipify.org v4/v6, ipinfo.io JSON picked by regex). argv, never a shell; stale callbacks of a restarted run are dropped by `G_IO_ERROR_CANCELLED` / process identity
-- `ui.c` views Devices · Wi-Fi · Connections · Traffic · Diagnostics (per-view selection by key: iface / SSID / UUID / iface / tool name), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
+- `lan.c` LAN scan (view `6`, auto on first visit): UDP packet to port 9 of every address (subnet capped at /22) makes the kernel ARP-resolve it; after 2.5 s complete entries (flags 0x2) of that interface from `/proc/net/arp`. Self + gateway marked, names via reverse DNS, vendors from `/usr/share/nmap/nmap-mac-prefixes` (newer prefixes unknown; IEEE oui.txt is no better), locally administered MAC → "randomized MAC". Ports per host: `nmap -F -T4 -Pn --` (connect scan, no root). Host menu jumps to Diagnostics ping/mtr (`ui_select_key`)
+- `ui.c` views Devices · Wi-Fi · Connections · Traffic · Diagnostics · LAN (per-view selection by key: iface / SSID / UUID / iface / tool name / IP), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
 - `main.c` log, keys, item menu, IP/DNS editor (one menu, both families, Save / Save and apply / Discard), `--share SSID` / `--share-hotspot`, D-Bus `io.github.network_manager.UI` `Share(s)` at `/io/github/network_manager/UI` ("" = hotspot), Wi-Fi password prompt before new secured connects, settings, loop · `config.c` `[settings]` bools
 - `tray.c` `--tray`: icon `network-manager[-offline]-symbolic`, menu = Wi-Fi switch, hotspot switch (`wifi_hotspot_resume`: saved one or hostname + random password) + share, networks (unsaved secured → NM asks an agent, i.e. GNOME Shell's dialog) + share current, wired switches; share = UI.Share + `RaiseUi` signal if the TUI is open, else spawn it with `--share…` · `gnome-shell-extension/` left click open/raise/close, right click menu, raises the window on `RaiseUi`
 - `qr.c` `WIFI:T:…;S:…;P:…;H:true;;` text (escapes `\ ; , : "`) + libqrencode → `ui_info_qr` draws it with ▀ half blocks, real black/white; share = saved password via `wifi_saved_password` (get_secrets), open networks directly, hotspot via its menu
@@ -48,7 +49,7 @@ Done:
 
 Planned:
 - connection editor: zone, clone, import/export · WireGuard preshared keys in the UI · `vpn.c` plugin VPNs · enterprise Wi-Fi
-- traffic: per-day totals, data cap for metered links · `lan.c` LAN scan
+- traffic: per-day totals, data cap for metered links
 - `smart.c` rules (shared by TUI + tray; pause in tray while TUI owns `…UI` name, like audio-manager)
 
 ## Notes
@@ -60,6 +61,7 @@ Planned:
 - Test the tray headless with `gdbus call --session --dest io.github.network_manager.Tray --object-path /io/github/network_manager/Tray --method io.github.network_manager.Tray.GetMenu`.
 - **NM 1.46 on Ubuntu crashes (assertion `nm-settings-utils.c:103`, systemd restarts it) when a second profile with the same interface name is added** — netplan-integration bug class (LP #2038811). Never add duplicates in tests. NM also leaves `/etc/netplan/90-NM-<uuid>.yaml` behind (root-only cleanup).
 - No `nm_device_get_ifindex` in libnm: identify devices by iface name.
+- Port-scan only this machine in tests, never other LAN devices without asking.
 - Never print WireGuard private keys in tests: compare `nmcli -s -g wireguard.private-key con show X | wg pubkey` against the expected public key (base64 ends in `=`: use `cut -d= -f2-`).
 - QR check: write the `Qr` as PGM in a harness and decode with `python3 -I` + `cv2.QRCodeDetector` (installed).
 - Harness pitfall (bit twice): `f(..., call(&e), e)` reads `e` before the call fills it — evaluate the call first.

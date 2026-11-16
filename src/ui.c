@@ -3,6 +3,7 @@
 #include "config.h"
 #include "conn.h"
 #include "diag.h"
+#include "lan.h"
 #include "nm.h"
 #include "qr.h"
 #include "traffic.h"
@@ -31,7 +32,7 @@
 static struct notcurses *nc;
 static struct ncplane *P;
 
-static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi", "Connections", "Traffic", "Diagnostics"};
+static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi", "Connections", "Traffic", "Diagnostics", "LAN"};
 static int view;
 /* per view: selected item's key (interface / SSID), follows it across list changes */
 static char *sel_key[V_COUNT];
@@ -270,6 +271,16 @@ static gint dev_cmp(gconstpointer a, gconstpointer b) {
 /* items of the current view: NMDevice* / NMRemoteConnection* (borrowed) or NetAp* (owned) */
 static GPtrArray *visible(void) {
   g_autofree char *needle = search ? g_utf8_casefold(search, -1) : NULL;
+  if (view == V_LAN) {
+    GPtrArray *out = g_ptr_array_new();
+    const GPtrArray *hosts = lan_hosts();
+    for (guint i = 0; hosts && i < hosts->len; i++) {
+      LanHost *h = hosts->pdata[i];
+      if (!needle || match(h->ip, needle) || match(h->name, needle) || match(h->vendor, needle) || match(h->mac, needle))
+        g_ptr_array_add(out, h);
+    }
+    return out;
+  }
   if (view == V_DIAG) {
     GPtrArray *tools = g_ptr_array_new();
     for (int t = 0; t < D_COUNT; t++)
@@ -308,6 +319,8 @@ static const char *item_key(gpointer item) {
     return nm_connection_get_uuid(item);
   if (view == V_DIAG)
     return ((DiagRun *)item)->name;
+  if (view == V_LAN)
+    return ((LanHost *)item)->ip;
   return view == V_WIFI ? ((NetAp *)item)->ssid : nm_device_get_iface(item); /* Devices, Traffic */
 }
 
@@ -373,6 +386,12 @@ void ui_set_view(int v) {
 }
 
 void ui_cycle_view(int dir) { ui_set_view(view + dir); }
+
+void ui_select_key(int v, const char *key) {
+  g_free(sel_key[v]);
+  sel_key[v] = g_strdup(key);
+  app_dirty();
+}
 
 #define STATE_W 36  /* device rows: state · connection column */
 #define SIGNAL_W 28 /* network rows: bars, %, band, security */
@@ -504,6 +523,24 @@ static void draw_traffic_row(int y, int x, int w, NMDevice *d, gboolean sel) {
         C_TEAL);
 }
 
+static void draw_lan_row(int y, int x, int w, LanHost *h, gboolean sel) {
+  row_start(y, x, w, h->ip, sel);
+  if (h->self)
+    put(y, x + 2, 1, C_GREEN, "●");
+  else if (h->gateway)
+    put(y, x + 2, 1, C_BLUE, "◆");
+  int right = MIN(w / 2, STATE_W);
+  int nw = w - 4 - right - 1;
+  bold(h->self || h->gateway);
+  int n = put(y, x + 4, nw, C_TEXT, h->ip);
+  bold(FALSE);
+  if (h->name)
+    putf(y, x + 4 + n, nw - n, C_DIM, " · %s", h->name);
+  int rx = x + w - right;
+  int mw = put(y, rx, right - 1, C_SUB, h->mac);
+  put(y, rx + mw + 1, right - 2 - mw, h->vendor ? C_TEXT : C_DIM, h->vendor ? h->vendor : "");
+}
+
 static uint32_t diag_color(const DiagRun *r) {
   return r->state == DS_RUNNING ? C_YELLOW : r->state == DS_OK ? C_GREEN : r->state == DS_FAIL ? C_RED : C_DIM;
 }
@@ -528,6 +565,8 @@ static const char *empty_msg(void) {
     return "No matches — Esc: clear search";
   if (view == V_DIAG)
     return "";
+  if (view == V_LAN)
+    return lan_scanning() ? lan_status() : lan_status() ? lan_status() : "s: scan the local network";
   if (!net_client())
     return "Connecting to NetworkManager…";
   if (!net_running())
@@ -561,6 +600,8 @@ static void draw_list(int y, int x, int h, int w) {
       g_string_append_printf(t, age < 60 ? "· scanned %llds ago " : "· scanned %lld min ago ",
                              (long long)(age < 60 ? age : age / 60));
   }
+  if (view == V_LAN && lan_status())
+    g_string_printf(t, " LAN · %s ", lan_status());
   if (search)
     g_string_append_printf(t, "· /%s ", search);
   g_autofree char *title = g_string_free(t, FALSE);
@@ -571,13 +612,14 @@ static void draw_list(int y, int x, int h, int w) {
   bg(C_BG);
   gboolean wifi = view == V_WIFI;
   put(y + 1, x + 2, w - 4, C_DIM, wifi ? "   Network" : view == V_CONNECTIONS ? "   Name"
-                                   : view == V_DIAG ? "   Tool" : "   Interface");
+                                   : view == V_DIAG ? "   Tool" : view == V_LAN ? "   Address" : "   Interface");
   if (view == V_TRAFFIC) {
     int right = MIN((w - 2) * 2 / 3, 2 * 12 + 4 + SPARK_W + 1);
     put(y + 1, x + w - 1 - right, right, C_DIM, "Download     Upload       Last 12 s");
   }
   if (view != V_TRAFFIC)
-    put(y + 1, x + w - 1 - MIN((w - 2) / 2, wifi ? SIGNAL_W : STATE_W), STATE_W, C_DIM, wifi ? "Signal" : "State");
+    put(y + 1, x + w - 1 - MIN((w - 2) / 2, wifi ? SIGNAL_W : STATE_W), STATE_W, C_DIM,
+        wifi ? "Signal" : view == V_LAN ? "MAC · Vendor" : "State");
 
   if (!n) {
     const char *msg = empty_msg();
@@ -600,6 +642,8 @@ static void draw_list(int y, int x, int h, int w) {
       draw_diag_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
     else if (view == V_TRAFFIC)
       draw_traffic_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
+    else if (view == V_LAN)
+      draw_lan_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
     else
       draw_dev_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
   }
@@ -930,6 +974,28 @@ static void ping_graph(Cursor *c, const DiagRun *r) {
   c->y += h;
 }
 
+static void lan_details(Cursor *c, LanHost *h) {
+  bold(TRUE);
+  put(c->y++, c->x, c->w, C_TEXT, h->ip);
+  bold(FALSE);
+  kv(c, "Name", C_TEXT, h->name);
+  kv(c, "Role", h->self ? C_GREEN : C_BLUE, h->self ? "this machine" : h->gateway ? "gateway (router)" : NULL);
+  kv(c, "MAC", C_SUB, h->mac);
+  kv(c, "Vendor", C_TEXT, h->vendor ? h->vendor : "unknown");
+  kv(c, "Interface", C_SUB, lan_iface());
+  section(c, "Ports");
+  if (h->port_scanning) {
+    kv(c, "", C_YELLOW, "scanning the 100 most common ports…");
+  } else if (h->ports) {
+    g_auto(GStrv) lines = g_strsplit(h->ports, "\n", -1);
+    for (char **l = lines; *l && row_ok(c); l++)
+      if (**l)
+        put(c->y++, c->x + 1, c->w - 1, g_str_has_prefix(*l, "PORT") ? C_DIM : C_TEXT, *l);
+  } else {
+    kv(c, "", C_DIM, lan_can_portscan() ? "p: scan the 100 most common ports (nmap)" : "install nmap for port scans");
+  }
+}
+
 /* output tail that fits; long lines are cut, not wrapped (mtr's table) */
 static void diag_details(Cursor *c, const DiagRun *r) {
   bold(TRUE);
@@ -962,6 +1028,7 @@ static void draw_details(int y, int x, int h, int w) {
   NMDevice *d = view == V_DEVICES || view == V_TRAFFIC ? net_device(key) : NULL;
   g_autoptr(NetAp) a = view == V_WIFI ? wifi_find(key) : NULL;
   NMRemoteConnection *rc = view == V_CONNECTIONS ? conn_find(key) : NULL;
+  LanHost *lh = view == V_LAN ? lan_host(key) : NULL;
   const DiagRun *dr = NULL;
   for (int t = 0; view == V_DIAG && key && t < D_COUNT; t++)
     if (g_str_equal(diag_get(t)->name, key))
@@ -978,6 +1045,8 @@ static void draw_details(int y, int x, int h, int w) {
     conn_details(&c, rc);
   else if (dr)
     diag_details(&c, dr);
+  else if (lh)
+    lan_details(&c, lh);
   else
     put(y + 2, x + 3, w - 6, C_DIM, view == V_WIFI ? "Select a network" : view == V_CONNECTIONS ? "Select a connection"
                                                                                            : "Select a device");
@@ -1078,6 +1147,13 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
   },
   [V_TRAFFIC] = {
     {{"↑↓", "select", 0},          {"⇥", "view", NCKEY_TAB}},
+    {{"/", "search", '/'},         {"o", "settings", 'o'}},
+    {{"?", "help", '?'},           {"q", "quit", 'q'}},
+  },
+  [V_LAN] = {
+    {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
+    {{"s", "scan", 's'},           {"i", "interface", 'i'}},
+    {{"p", "ports (nmap)", 'p'},   {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
