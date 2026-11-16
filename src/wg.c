@@ -1,11 +1,15 @@
 #include "wg.h"
 #include "app.h"
 #include "config.h"
+#include "conn.h"
 #include "nm.h"
 #include <gio/gio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 /* ---------- import ---------- */
+
+const char *wg_ifname_owner(const char *ifname);
 
 static void added_cb(GObject *src, GAsyncResult *res, gpointer ud) {
   g_autofree char *id = ud;
@@ -28,14 +32,12 @@ void wg_import(const char *path) {
   }
   /* one profile per interface: a second one conflicts, and adding it crashed
    * Ubuntu's netplan-backed NetworkManager 1.46 (assertion, see CLAUDE.md) */
-  const char *ifname = nm_connection_get_interface_name(c);
-  const GPtrArray *all = nm_client_get_connections(net_client());
-  for (guint i = 0; all && i < all->len; i++)
-    if (g_strcmp0(nm_connection_get_interface_name(all->pdata[i]), ifname) == 0) {
-      app_log(LOG_WARN, "Not imported: connection “%s” already uses interface %s — delete or rename it first",
-              nm_connection_get_id(all->pdata[i]), ifname);
-      return;
-    }
+  const char *ifname = nm_connection_get_interface_name(c), *owner = wg_ifname_owner(ifname);
+  if (owner) {
+    app_log(LOG_WARN, "Not imported: connection “%s” already uses interface %s — delete or rename it first", owner,
+            ifname);
+    return;
+  }
   g_object_set(nm_connection_get_setting_connection(c), NM_SETTING_CONNECTION_AUTOCONNECT, FALSE, NULL);
   nm_client_add_connection_async(net_client(), c, TRUE, NULL, added_cb, g_strdup(nm_connection_get_id(c)));
 }
@@ -158,4 +160,147 @@ static gboolean read_u64(const char *iface, const char *name, guint64 *v) {
 
 gboolean wg_iface_bytes(const char *iface, guint64 *rx, guint64 *tx) {
   return iface && strchr(iface, '/') == NULL && read_u64(iface, "rx_bytes", rx) && read_u64(iface, "tx_bytes", tx);
+}
+
+/* ---------- keys (wireguard-tools; libnm has no Curve25519) ---------- */
+
+static char *wg_tool(const char *cmd, const char *input, GError **err) {
+  g_autoptr(GSubprocess) p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                              G_SUBPROCESS_FLAGS_STDERR_SILENCE, err, "wg", cmd, NULL);
+  g_autofree char *out = NULL;
+  if (!p || !g_subprocess_communicate_utf8(p, input, NULL, &out, NULL, err))
+    return NULL;
+  if (!g_subprocess_get_successful(p) || !out) {
+    g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED, "wg %s failed", cmd);
+    return NULL;
+  }
+  return g_strdup(g_strstrip(out));
+}
+
+char *wg_genkey(GError **err) { return wg_tool("genkey", NULL, err); }
+char *wg_pubkey(const char *privkey, GError **err) { return wg_tool("pubkey", privkey, err); }
+
+/* ---------- create ---------- */
+
+const char *wg_ifname_owner(const char *ifname) {
+  const GPtrArray *all = nm_client_get_connections(net_client());
+  for (guint i = 0; all && i < all->len; i++)
+    if (g_strcmp0(nm_connection_get_interface_name(all->pdata[i]), ifname) == 0)
+      return nm_connection_get_id(all->pdata[i]);
+  return NULL;
+}
+
+static gboolean bad(GError **err, const char *what, const char *value) {
+  g_set_error(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid %s: %s", what, value);
+  return FALSE;
+}
+
+static void created_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  g_autofree char *id = ud;
+  g_autoptr(GError) err = NULL;
+  g_autoptr(NMRemoteConnection) rc = nm_client_add_connection_finish(NM_CLIENT(src), res, &err);
+  if (rc)
+    app_log(LOG_OK, "Created WireGuard connection %s (autoconnect off — c activates it)", id);
+  else
+    app_log(LOG_ERR, "Creating %s failed: %s", id, err->message);
+}
+
+static NMWireGuardPeer *build_peer(const WgNew *n, GError **err) {
+  NMWireGuardPeer *p = nm_wireguard_peer_new();
+  gboolean ok = nm_wireguard_peer_set_public_key(p, n->peer_key, FALSE) ||
+                bad(err, "peer public key (44 base64 characters)", n->peer_key);
+  if (ok && n->endpoint && *n->endpoint) {
+    ok = nm_wireguard_peer_set_endpoint(p, n->endpoint, FALSE) || bad(err, "endpoint (host:port)", n->endpoint);
+    nm_wireguard_peer_set_persistent_keepalive(p, 25); /* keeps NAT mappings open */
+  }
+  g_auto(GStrv) ips = g_regex_split_simple("[,\\s]+", n->allowed_ips ? n->allowed_ips : "", 0, 0);
+  for (char **ip = ips; ok && *ip; ip++)
+    ok = !**ip || nm_wireguard_peer_append_allowed_ip(p, *ip, FALSE) || bad(err, "allowed IP", *ip);
+  if (!ok) {
+    nm_wireguard_peer_unref(p);
+    return NULL;
+  }
+  nm_wireguard_peer_seal(p);
+  return p;
+}
+
+gboolean wg_create(const WgNew *n, char **pubkey, GError **err) {
+  if (!nm_utils_is_valid_iface_name(n->ifname, NULL) || strlen(n->ifname) > 15)
+    return bad(err, "interface name (1–15 characters, no spaces or slashes)", n->ifname);
+  if (wg_ifname_owner(n->ifname))
+    return bad(err, "interface name, already used by", wg_ifname_owner(n->ifname));
+
+  g_autoptr(NMConnection) c = nm_simple_connection_new();
+  NMSetting *s = nm_setting_connection_new();
+  g_autofree char *uuid = nm_utils_uuid_generate();
+  g_object_set(s, NM_SETTING_CONNECTION_ID, n->ifname, NM_SETTING_CONNECTION_UUID, uuid,
+               NM_SETTING_CONNECTION_TYPE, NM_SETTING_WIREGUARD_SETTING_NAME, NM_SETTING_CONNECTION_INTERFACE_NAME,
+               n->ifname, NM_SETTING_CONNECTION_AUTOCONNECT, FALSE, NULL);
+  nm_connection_add_setting(c, s);
+
+  /* addresses: IPv4 and IPv6 in one list; a family without any is disabled */
+  GString *v4 = g_string_new(NULL), *v6 = g_string_new(NULL);
+  g_auto(GStrv) addrs = g_regex_split_simple("[,\\s]+", n->addresses, 0, 0);
+  for (char **a = addrs; *a; a++)
+    if (**a)
+      g_string_append_printf(strchr(*a, ':') ? v6 : v4, "%s ", *a);
+  g_autofree char *v4s = g_string_free(v4, FALSE), *v6s = g_string_free(v6, FALSE);
+  if (!*v4s && !*v6s)
+    return bad(err, "addresses", "none given");
+  NMSettingIPConfig *ip4 = conn_ip(c, AF_INET), *ip6 = conn_ip(c, AF_INET6);
+  if (!conn_set_addresses(c, AF_INET, v4s, err) || !conn_set_addresses(c, AF_INET6, v6s, err))
+    return FALSE;
+  g_object_set(ip4, NM_SETTING_IP_CONFIG_METHOD, *v4s ? "manual" : "disabled", NULL);
+  g_object_set(ip6, NM_SETTING_IP_CONFIG_METHOD, *v6s ? "manual" : "disabled", NULL);
+
+  NMWireGuardPeer *peer = NULL;
+  if (n->peer_key && *n->peer_key && !(peer = build_peer(n, err)))
+    return FALSE;
+  g_autofree char *priv = wg_genkey(err);
+  *pubkey = priv ? wg_pubkey(priv, err) : NULL;
+  if (!*pubkey) {
+    if (peer)
+      nm_wireguard_peer_unref(peer);
+    return FALSE;
+  }
+  NMSetting *w = nm_setting_wireguard_new();
+  g_object_set(w, NM_SETTING_WIREGUARD_PRIVATE_KEY, priv, NULL); /* system-owned: stored by NetworkManager */
+  if (peer) {
+    nm_setting_wireguard_append_peer(NM_SETTING_WIREGUARD(w), peer);
+    nm_wireguard_peer_unref(peer);
+  }
+  nm_connection_add_setting(c, w);
+  if (!nm_connection_verify(c, err)) {
+    g_clear_pointer(pubkey, g_free);
+    return FALSE;
+  }
+  nm_client_add_connection_async(net_client(), c, TRUE, NULL, created_cb, g_strdup(n->ifname));
+  return TRUE;
+}
+
+/* ---------- own public key (from the stored private key) ---------- */
+
+static GHashTable *pubkeys; /* uuid → public key, "" = not readable */
+
+static void secrets_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  g_autofree char *uuid = ud;
+  g_autoptr(GVariant) v = nm_remote_connection_get_secrets_finish(NM_REMOTE_CONNECTION(src), res, NULL);
+  g_autoptr(GVariant) w = v ? g_variant_lookup_value(v, NM_SETTING_WIREGUARD_SETTING_NAME, NULL) : NULL;
+  const char *priv = NULL;
+  char *pub = NULL;
+  if (w && g_variant_lookup(w, NM_SETTING_WIREGUARD_PRIVATE_KEY, "&s", &priv))
+    pub = wg_pubkey(priv, NULL);
+  g_hash_table_replace(pubkeys, g_steal_pointer(&uuid), pub ? pub : g_strdup(""));
+  app_dirty();
+}
+
+const char *wg_own_pubkey(NMRemoteConnection *rc) {
+  const char *uuid = nm_connection_get_uuid(NM_CONNECTION(rc));
+  if (!pubkeys)
+    pubkeys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  if (!g_hash_table_contains(pubkeys, uuid)) {
+    g_hash_table_insert(pubkeys, g_strdup(uuid), NULL); /* pending */
+    nm_remote_connection_get_secrets_async(rc, NM_SETTING_WIREGUARD_SETTING_NAME, NULL, secrets_cb, g_strdup(uuid));
+  }
+  return g_hash_table_lookup(pubkeys, uuid);
 }

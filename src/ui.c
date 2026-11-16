@@ -666,12 +666,15 @@ static char *traffic(guint64 rx, guint64 tx) {
 
 /* configured peers from the settings; handshake and per-peer traffic from
  * the kernel (root only, see wg.c) while active */
-static void wg_rows(Cursor *c, NMConnection *con, gboolean active) {
+static void wg_rows(Cursor *c, NMRemoteConnection *rc, gboolean active) {
+  NMConnection *con = NM_CONNECTION(rc);
   NMSettingWireGuard *s = NM_SETTING_WIREGUARD(nm_connection_get_setting(con, NM_TYPE_SETTING_WIREGUARD));
   const char *iface = nm_connection_get_interface_name(con);
   if (!s)
     return;
   section(c, "WireGuard");
+  const char *pub = wg_own_pubkey(rc);
+  kv(c, "Public key", pub && *pub ? C_TEXT : C_DIM, !pub ? "…" : *pub ? pub : "not readable");
   g_autofree char *port = nm_setting_wireguard_get_listen_port(s)
                               ? g_strdup_printf("%u", nm_setting_wireguard_get_listen_port(s)) : g_strdup("random");
   kv(c, "Listen port", C_SUB, port);
@@ -742,7 +745,7 @@ static void conn_details(Cursor *c, NMRemoteConnection *rc) {
   }
   kv(c, "UUID", C_DIM, nm_connection_get_uuid(con));
   kv(c, "File", C_DIM, nm_remote_connection_get_filename(rc));
-  wg_rows(c, con, ac != NULL);
+  wg_rows(c, rc, ac != NULL);
   ip_setting_rows(c, nm_connection_get_setting_ip4_config(con), "IPv4");
   ip_setting_rows(c, nm_connection_get_setting_ip6_config(con), "IPv6");
 }
@@ -860,7 +863,8 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "activate", 'c'},       {"d", "deactivate", 'd'}},
     {{"e", "edit", 'e'},    {"X", "delete", 'X'}},
-    {{"I", "import WireGuard", 'I'}, {"⇥", "view", NCKEY_TAB}},
+    {{"W", "new WireGuard", 'W'},  {"I", "import WireGuard", 'I'}},
+    {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },

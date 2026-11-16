@@ -18,3 +18,19 @@ void wg_refresh(const char *iface);
 const WgPeer *wg_peer(const char *iface, const char *pubkey); /* NULL = unknown */
 const char *wg_status(void); /* why per-peer data is missing, or NULL */
 gboolean wg_iface_bytes(const char *iface, guint64 *rx, guint64 *tx); /* from sysfs, no root */
+
+/* id of the connection using this interface name, or NULL */
+const char *wg_ifname_owner(const char *ifname);
+
+/* new connection with a fresh key pair, autoconnect off; peer optional
+ * (empty peer_key). Lists are comma separated. On success *pubkey is this
+ * side's public key (for the peer's config) and the add runs async. */
+typedef struct {
+  const char *ifname, *addresses, *peer_key, *endpoint, *allowed_ips;
+} WgNew;
+gboolean wg_create(const WgNew *n, char **pubkey, GError **err);
+char *wg_genkey(GError **err);
+char *wg_pubkey(const char *privkey, GError **err);
+/* this side's public key, derived from the stored private key; NULL while
+ * loading, "" if not readable */
+const char *wg_own_pubkey(NMRemoteConnection *rc);

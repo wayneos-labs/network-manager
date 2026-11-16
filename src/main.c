@@ -790,6 +790,7 @@ static void show_help(void) {
           "Connections view: e  edit autoconnect, priority, metered, MTU, IPv4/IPv6 addresses,\n"
           "gateway, routes, DNS (save, or save and apply live)\n"
           "c/d  activate / deactivate    X  delete    I  import a WireGuard .conf\n"
+          "W  new WireGuard connection (generates the key pair, shows this side's public key)\n"
           "WireGuard handshakes need root: allow `/usr/bin/wg show` in sudoers (NOPASSWD), then enable in o\n"
           "w  Wi-Fi on/off    1-3  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
@@ -800,6 +801,78 @@ static void show_help(void) {
 }
 
 /* ---------- input & loop ---------- */
+
+/* new WireGuard connection: interface → addresses → peer key → endpoint →
+ * allowed IPs; an empty peer key creates it without a peer */
+enum { WG_IFNAME, WG_ADDR, WG_PEER, WG_ENDPOINT, WG_ALLOWED, WG_STEPS };
+
+typedef struct {
+  int step;
+  char *v[WG_STEPS];
+} WgWizard;
+
+static void wizard_free(WgWizard *z) {
+  for (int i = 0; i < WG_STEPS; i++)
+    g_free(z->v[i]);
+  g_free(z);
+}
+
+static void wizard_ask(WgWizard *z);
+
+static void wizard_finish(WgWizard *z) {
+  WgNew n = {z->v[WG_IFNAME], z->v[WG_ADDR], z->v[WG_PEER], z->v[WG_ENDPOINT], z->v[WG_ALLOWED]};
+  g_autofree char *pub = NULL;
+  g_autoptr(GError) err = NULL;
+  if (!wg_create(&n, &pub, &err)) {
+    app_log(LOG_WARN, "%s", err->message);
+    /* back to the step the error is about */
+    z->step = g_str_has_prefix(err->message, "Invalid interface") ? WG_IFNAME
+            : g_str_has_prefix(err->message, "Invalid peer") ? WG_PEER
+            : g_str_has_prefix(err->message, "Invalid endpoint") ? WG_ENDPOINT
+            : g_str_has_prefix(err->message, "Invalid allowed") ? WG_ALLOWED : WG_ADDR;
+    wizard_ask(z);
+    return;
+  }
+  app_log(LOG_INFO, "%s: public key %s", n.ifname, pub);
+  g_autofree char *msg = g_strdup_printf("Public key of this side (put it into the peer's config):\n\n%s\n\n"
+                                         "Autoconnect is off: select it and press c to connect.", pub);
+  ui_info("WireGuard created", msg, NULL);
+  wizard_free(z);
+}
+
+static void wizard_cb(const char *text, gpointer ud) {
+  WgWizard *z = ud;
+  if (!text) {
+    wizard_free(z);
+    return;
+  }
+  g_free(z->v[z->step]);
+  z->v[z->step] = g_strstrip(g_strdup(text));
+  if (z->step == WG_IFNAME && wg_ifname_owner(z->v[WG_IFNAME])) {
+    app_log(LOG_WARN, "Interface %s is already used by “%s”", z->v[WG_IFNAME], wg_ifname_owner(z->v[WG_IFNAME]));
+  } else if (z->step == WG_PEER && !*z->v[WG_PEER]) {
+    wizard_finish(z); /* no peer: done */
+    return;
+  } else if (++z->step == WG_STEPS) {
+    wizard_finish(z);
+    return;
+  }
+  wizard_ask(z);
+}
+
+static void wizard_ask(WgWizard *z) {
+  static const struct { const char *text, *def; } steps[] = {
+    {"Interface name (also the connection name), e.g. wg0:", "wg0"},
+    {"This side's addresses inside the tunnel, comma separated, e.g. 10.8.0.2/24, fd08::2/64:", ""},
+    {"Peer's public key (44 characters). Empty = create without a peer.", ""},
+    {"Peer's endpoint host:port, e.g. vpn.example.com:51820. Empty = the peer connects to us.", ""},
+    {"Allowed IPs routed through the tunnel. 0.0.0.0/0, ::/0 = all traffic; e.g. 10.8.0.0/24 = only that net:",
+     "0.0.0.0/0, ::/0"},
+  };
+  g_autofree char *title = g_strdup_printf("New WireGuard (%d/%d)", z->step + 1, WG_STEPS);
+  const char *cur = z->v[z->step] ? z->v[z->step] : steps[z->step].def;
+  ui_prompt(title, steps[z->step].text, cur, FALSE, NULL, wizard_cb, z, NULL);
+}
 
 static void import_cb(const char *text, gpointer ud) {
   (void)ud;
@@ -839,6 +912,10 @@ static void handle_key(const ncinput *ni) {
   case '?': show_help(); return;
   }
 
+  if (k == 'W' && ui_view() == V_CONNECTIONS) {
+    wizard_ask(g_new0(WgWizard, 1));
+    return;
+  }
   if (k == 'I' && ui_view() == V_CONNECTIONS) {
     ui_prompt("Import WireGuard", "Path of a wg-quick .conf file (its name becomes the interface name):", "~/",
               FALSE, NULL, import_cb, NULL, NULL);
