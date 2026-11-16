@@ -270,3 +270,117 @@ gboolean conn_save(NMRemoteConnection *rc, NMConnection *edited, gboolean apply,
                                NM_SETTINGS_UPDATE2_FLAG_TO_DISK, NULL, NULL, saved_cb, r);
   return TRUE;
 }
+
+/* ---------- routes ---------- */
+
+char *conn_routes_str(NMSettingIPConfig *s) {
+  GString *out = g_string_new(NULL);
+  for (guint i = 0; i < nm_setting_ip_config_get_num_routes(s); i++) {
+    NMIPRoute *r = nm_setting_ip_config_get_route(s, i);
+    g_string_append_printf(out, "%s%s/%u", i ? ", " : "", nm_ip_route_get_dest(r), nm_ip_route_get_prefix(r));
+    if (nm_ip_route_get_next_hop(r))
+      g_string_append_printf(out, " via %s", nm_ip_route_get_next_hop(r));
+    if (nm_ip_route_get_metric(r) >= 0)
+      g_string_append_printf(out, " metric %lld", (long long)nm_ip_route_get_metric(r));
+  }
+  return g_string_free(out, FALSE);
+}
+
+/* "10.0.0.0/8 via 192.168.1.1 metric 100, 172.16.0.0/12"; prefix defaults to a host route */
+gboolean conn_set_routes(NMConnection *c, int family, const char *list, GError **err) {
+  g_auto(GStrv) items = g_strsplit(list ? list : "", ",", -1);
+  g_autoptr(GPtrArray) routes = g_ptr_array_new_with_free_func((GDestroyNotify)nm_ip_route_unref);
+  for (char **p = items; *p; p++) {
+    g_auto(GStrv) tok = g_regex_split_simple("\\s+", g_strstrip(*p), 0, 0);
+    if (!tok[0] || !*tok[0])
+      continue;
+    g_auto(GStrv) dp = g_strsplit(tok[0], "/", 2);
+    guint64 prefix = family == AF_INET ? 32 : 128;
+    if (dp[1] && !g_ascii_string_to_unsigned(dp[1], 10, 0, family == AF_INET ? 32 : 128, &prefix, NULL))
+      return bad(err, "route prefix", *p);
+    const char *via = NULL;
+    gint64 metric = -1;
+    for (int i = 1; tok[i]; i += 2) {
+      if (!tok[i + 1])
+        return bad(err, "route (expected: dest/prefix [via gateway] [metric n])", *p);
+      guint64 m;
+      if (g_str_equal(tok[i], "via") && nm_utils_ipaddr_valid(family, tok[i + 1]))
+        via = tok[i + 1];
+      else if (g_str_equal(tok[i], "metric") && g_ascii_string_to_unsigned(tok[i + 1], 10, 0, G_MAXUINT32, &m, NULL))
+        metric = (gint64)m;
+      else
+        return bad(err, "route", *p);
+    }
+    NMIPRoute *r = nm_ip_route_new(family, dp[0], (guint)prefix, via, metric, NULL);
+    if (!r)
+      return bad(err, "route destination", *p);
+    g_ptr_array_add(routes, r);
+  }
+  NMSettingIPConfig *s = conn_ip(c, family);
+  nm_setting_ip_config_clear_routes(s);
+  for (guint i = 0; i < routes->len; i++)
+    nm_setting_ip_config_add_route(s, routes->pdata[i]);
+  return TRUE;
+}
+
+/* ---------- connection-wide ---------- */
+
+/* the type setting that carries "mtu", if the type has one */
+static NMSetting *mtu_setting(NMConnection *c) {
+  NMSetting *s = NM_SETTING(nm_connection_get_setting_wired(c));
+  if (!s)
+    s = NM_SETTING(nm_connection_get_setting_wireless(c));
+  if (!s)
+    s = nm_connection_get_setting(c, NM_TYPE_SETTING_WIREGUARD);
+  return s;
+}
+
+gboolean conn_has_mtu(NMConnection *c) { return mtu_setting(c) != NULL; }
+
+guint32 conn_mtu(NMConnection *c) {
+  NMSetting *s = mtu_setting(c);
+  guint32 mtu = 0;
+  if (s)
+    g_object_get(s, "mtu", &mtu, NULL);
+  return mtu;
+}
+
+/* "" or "auto" = 0 (automatic) */
+gboolean conn_set_mtu(NMConnection *c, const char *text, GError **err) {
+  NMSetting *s = mtu_setting(c);
+  g_autofree char *t = g_strstrip(g_strdup(text ? text : ""));
+  guint64 mtu = 0;
+  if (!s) {
+    g_set_error(err, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "This connection type has no MTU setting");
+    return FALSE;
+  }
+  if (*t && !g_str_equal(t, "auto") && !g_ascii_string_to_unsigned(t, 10, 576, 65535, &mtu, NULL))
+    return bad(err, "MTU (576–65535, or auto)", t);
+  g_object_set(s, "mtu", (guint32)mtu, NULL);
+  return TRUE;
+}
+
+static NMSettingConnection *sc(NMConnection *c) { return nm_connection_get_setting_connection(c); }
+
+void conn_set_metered(NMConnection *c, NMMetered m) {
+  g_object_set(sc(c), NM_SETTING_CONNECTION_METERED, m, NULL);
+}
+
+void conn_set_autoconnect(NMConnection *c, gboolean on) {
+  g_object_set(sc(c), NM_SETTING_CONNECTION_AUTOCONNECT, on, NULL);
+}
+
+gboolean conn_set_priority(NMConnection *c, const char *text, GError **err) {
+  gint64 prio;
+  g_autofree char *t = g_strstrip(g_strdup(text ? text : ""));
+  if (!g_ascii_string_to_signed(t, 10, NM_SETTING_CONNECTION_AUTOCONNECT_PRIORITY_MIN,
+                                NM_SETTING_CONNECTION_AUTOCONNECT_PRIORITY_MAX, &prio, NULL))
+    return bad(err, "priority (-999–999)", t);
+  g_object_set(sc(c), NM_SETTING_CONNECTION_AUTOCONNECT_PRIORITY, (int)prio, NULL);
+  return TRUE;
+}
+
+const char *conn_metered_str(NMMetered m) {
+  return m == NM_METERED_YES || m == NM_METERED_GUESS_YES ? "yes"
+       : m == NM_METERED_NO || m == NM_METERED_GUESS_NO   ? "no" : "automatic";
+}

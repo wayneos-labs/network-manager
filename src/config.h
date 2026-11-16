@@ -3,6 +3,7 @@
 
 typedef struct {
   gboolean show_all;
+  gboolean wg_sudo;
 } Config;
 
 typedef struct {

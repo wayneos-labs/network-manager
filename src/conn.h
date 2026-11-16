@@ -25,5 +25,16 @@ gboolean conn_set_gateway(NMConnection *c, int family, const char *gw, GError **
 gboolean conn_set_dns(NMConnection *c, int family, const char *list, GError **err);
 gboolean conn_set_search(NMConnection *c, int family, const char *list, GError **err);
 void conn_set_ignore_auto_dns(NMConnection *c, int family, gboolean ignore);
+char *conn_routes_str(NMSettingIPConfig *s); /* "dest/prefix [via gw] [metric n], …" */
+gboolean conn_set_routes(NMConnection *c, int family, const char *list, GError **err);
+
+/* connection-wide */
+gboolean conn_has_mtu(NMConnection *c); /* Ethernet, Wi-Fi, WireGuard */
+guint32 conn_mtu(NMConnection *c);      /* 0 = automatic */
+gboolean conn_set_mtu(NMConnection *c, const char *text, GError **err);
+void conn_set_metered(NMConnection *c, NMMetered m);
+const char *conn_metered_str(NMMetered m); /* "yes" / "no" / "automatic" */
+void conn_set_autoconnect(NMConnection *c, gboolean on);
+gboolean conn_set_priority(NMConnection *c, const char *text, GError **err);
 /* verifies, writes to disk; apply: reapply on its devices without reconnecting */
 gboolean conn_save(NMRemoteConnection *rc, NMConnection *edited, gboolean apply, GError **err);

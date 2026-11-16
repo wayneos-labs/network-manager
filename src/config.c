@@ -5,6 +5,7 @@ Config cfg;
 
 const ConfigOpt config_opts[] = {
   {"show_all", "Show unmanaged and loopback devices", &cfg.show_all, FALSE},
+  {"wg_sudo", "WireGuard handshakes via sudo -n wg (needs a sudoers rule)", &cfg.wg_sudo, FALSE},
 };
 const int config_nopts = G_N_ELEMENTS(config_opts);
 

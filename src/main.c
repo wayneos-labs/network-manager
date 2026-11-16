@@ -5,6 +5,7 @@
 #include "nm.h"
 #include "qr.h"
 #include "tray.h"
+#include "wg.h"
 #include "ui.h"
 #include "wifi.h"
 #include <gio/gio.h>
@@ -361,19 +362,22 @@ static void forget_ap(const NetAp *a) {
   ui_menu("Forget network", msg, items, 1, NULL, forget_cb, g_strdup(a->ssid), g_free);
 }
 
-/* ---------- connection IP / DNS editor ----------
- * One menu for both families; every change goes to a copy of the saved
- * connection, which is written back on "Save". */
+/* ---------- connection editor ----------
+ * One menu: connection-wide settings, then IPv4 and IPv6. Every change goes
+ * to a copy of the saved connection, which is written back on "Save".
+ * Menu entries carry action ids; the menu reopens on the entry just changed. */
 
-enum { F_METHOD, F_ADDR, F_GW, F_DNS, F_SEARCH, F_AUTODNS, F_COUNT };
-enum { E_SAVE_APPLY = 2 * F_COUNT, E_SAVE, E_DISCARD };
+enum { G_AUTOCONNECT, G_PRIORITY, G_METERED, G_MTU, G_COUNT };
+enum { F_METHOD, F_ADDR, F_GW, F_ROUTES, F_DNS, F_SEARCH, F_AUTODNS, F_COUNT };
+#define FAM_ACT(fam, f) (G_COUNT + (fam) * F_COUNT + (f)) /* fam 0 = IPv4, 1 = IPv6 */
+enum { E_SAVE_APPLY = G_COUNT + 2 * F_COUNT, E_SAVE, E_DISCARD, E_COUNT };
 
 typedef struct {
   char *uuid;
   NMConnection *work; /* edited copy */
   gboolean dirty;
-  int family, field;  /* field being changed by an open prompt / submenu */
-  int acts[2 * F_COUNT + 3];
+  int act;            /* entry being changed by an open prompt / submenu */
+  int acts[E_COUNT];  /* action id per menu row */
 } Edit;
 
 static void edit_free(Edit *ed) {
@@ -382,53 +386,119 @@ static void edit_free(Edit *ed) {
   g_free(ed);
 }
 
-static void edit_menu(Edit *ed, int sel);
+static void edit_menu(Edit *ed, int sel_act);
 
-static char *field_label(Edit *ed, int family, int f) {
-  NMSettingIPConfig *s = conn_ip(ed->work, family);
-  const char *fam = family == AF_INET ? "IPv4" : "IPv6";
+static int act_family(int act) { return act < FAM_ACT(1, 0) ? AF_INET : AF_INET6; }
+static int act_field(int act) { return (act - G_COUNT) % F_COUNT; }
+
+static char *row_label(Edit *ed, int act) {
+  NMSettingConnection *sc = nm_connection_get_setting_connection(ed->work);
   g_autofree char *v = NULL;
+  const char *name;
+  if (act < G_COUNT) {
+    static const char *names[] = {"Autoconnect", "Priority", "Metered", "MTU"};
+    name = names[act];
+    switch (act) {
+    case G_AUTOCONNECT: v = g_strdup(nm_setting_connection_get_autoconnect(sc) ? "yes" : "no"); break;
+    case G_PRIORITY: v = g_strdup_printf("%d", nm_setting_connection_get_autoconnect_priority(sc)); break;
+    case G_METERED: v = g_strdup(conn_metered_str(nm_setting_connection_get_metered(sc))); break;
+    case G_MTU: v = conn_mtu(ed->work) ? g_strdup_printf("%u", conn_mtu(ed->work)) : g_strdup("auto"); break;
+    }
+    return g_strdup_printf("%-20s %s", name, v);
+  }
+  int family = act_family(act), f = act_field(act);
+  NMSettingIPConfig *s = conn_ip(ed->work, family);
+  static const char *names[] = {"method", "addresses", "gateway", "routes", "DNS servers", "search domains",
+                                "automatic DNS"};
   switch (f) {
   case F_METHOD: v = g_strdup(nm_setting_ip_config_get_method(s) ? nm_setting_ip_config_get_method(s) : "auto"); break;
   case F_ADDR: v = conn_addresses_str(s); break;
   case F_GW: v = g_strdup(nm_setting_ip_config_get_gateway(s)); break;
+  case F_ROUTES: v = conn_routes_str(s); break;
   case F_DNS: v = conn_dns_str(s); break;
   case F_SEARCH: v = conn_search_str(s); break;
   case F_AUTODNS: v = g_strdup(nm_setting_ip_config_get_ignore_auto_dns(s) ? "ignored" : "used"); break;
   }
-  static const char *names[] = {"method", "addresses", "gateway", "DNS servers", "search domains", "automatic DNS"};
-  return g_strdup_printf("%s %-15s %s", fam, names[f], v && *v ? v : "—");
+  return g_strdup_printf("%s %-15s %s", family == AF_INET ? "IPv4" : "IPv6", names[f], v && *v ? v : "—");
 }
 
 static void edit_prompt_cb(const char *text, gpointer ud) {
   Edit *ed = ud;
-  int sel = (ed->family == AF_INET ? 0 : F_COUNT) + ed->field;
   if (text) {
     g_autoptr(GError) err = NULL;
-    gboolean ok = ed->field == F_ADDR  ? conn_set_addresses(ed->work, ed->family, text, &err)
-                : ed->field == F_GW    ? conn_set_gateway(ed->work, ed->family, text, &err)
-                : ed->field == F_DNS   ? conn_set_dns(ed->work, ed->family, text, &err)
-                                       : conn_set_search(ed->work, ed->family, text, &err);
+    int family = act_family(ed->act);
+    gboolean ok;
+    if (ed->act == G_PRIORITY)
+      ok = conn_set_priority(ed->work, text, &err);
+    else if (ed->act == G_MTU)
+      ok = conn_set_mtu(ed->work, text, &err);
+    else switch (act_field(ed->act)) {
+    case F_ADDR: ok = conn_set_addresses(ed->work, family, text, &err); break;
+    case F_GW: ok = conn_set_gateway(ed->work, family, text, &err); break;
+    case F_ROUTES: ok = conn_set_routes(ed->work, family, text, &err); break;
+    case F_DNS: ok = conn_set_dns(ed->work, family, text, &err); break;
+    default: ok = conn_set_search(ed->work, family, text, &err); break;
+    }
     if (ok)
       ed->dirty = TRUE;
     else
       app_log(LOG_WARN, "%s", err->message);
   }
-  edit_menu(ed, sel);
+  edit_menu(ed, ed->act);
 }
 
 static void edit_method_cb(int idx, gpointer ud) {
   Edit *ed = ud;
   if (idx >= 0) {
-    conn_set_method(ed->work, ed->family, conn_methods(ed->family)[idx]);
+    conn_set_method(ed->work, act_family(ed->act), conn_methods(act_family(ed->act))[idx]);
     ed->dirty = TRUE;
   }
-  edit_menu(ed, (ed->family == AF_INET ? 0 : F_COUNT) + F_METHOD);
+  edit_menu(ed, ed->act);
 }
 
-static void edit_field(Edit *ed, int family, int f) {
-  ed->family = family;
-  ed->field = f;
+static const NMMetered metered_vals[] = {NM_METERED_UNKNOWN, NM_METERED_YES, NM_METERED_NO};
+
+static void edit_metered_cb(int idx, gpointer ud) {
+  Edit *ed = ud;
+  if (idx >= 0) {
+    conn_set_metered(ed->work, metered_vals[idx]);
+    ed->dirty = TRUE;
+  }
+  edit_menu(ed, ed->act);
+}
+
+static void edit_prompt(Edit *ed, const char *title, const char *help, const char *cur) {
+  ui_prompt(title, help, cur ? cur : "", FALSE, NULL, edit_prompt_cb, ed, NULL);
+}
+
+static void edit_general(Edit *ed, int act) {
+  NMSettingConnection *sc = nm_connection_get_setting_connection(ed->work);
+  if (act == G_AUTOCONNECT) {
+    conn_set_autoconnect(ed->work, !nm_setting_connection_get_autoconnect(sc));
+    ed->dirty = TRUE;
+    edit_menu(ed, act);
+  } else if (act == G_PRIORITY) {
+    g_autofree char *cur = g_strdup_printf("%d", nm_setting_connection_get_autoconnect_priority(sc));
+    edit_prompt(ed, "Autoconnect priority",
+                "-999 to 999. When several connections could start on the same device, the highest wins.", cur);
+  } else if (act == G_METERED) {
+    char *items[] = {"automatic (NetworkManager guesses)", "yes — limit background traffic", "no", NULL};
+    NMMetered m = nm_setting_connection_get_metered(sc);
+    ui_menu("Metered", "Metered connections tell apps and updates to save data.", items,
+            m == NM_METERED_YES ? 1 : m == NM_METERED_NO ? 2 : 0, NULL, edit_metered_cb, ed, NULL);
+  } else {
+    g_autofree char *cur = conn_mtu(ed->work) ? g_strdup_printf("%u", conn_mtu(ed->work)) : g_strdup("auto");
+    edit_prompt(ed, "MTU", "Largest packet size in bytes (576–65535), or auto. Typical: 1500, WireGuard 1420.", cur);
+  }
+}
+
+static void edit_field(Edit *ed, int act) {
+  ed->act = act;
+  if (act < G_COUNT) {
+    edit_general(ed, act);
+    return;
+  }
+  int family = act_family(act), f = act_field(act);
   NMSettingIPConfig *s = conn_ip(ed->work, family);
   gboolean v4 = family == AF_INET;
   if (f == F_METHOD) {
@@ -447,22 +517,24 @@ static void edit_field(Edit *ed, int family, int f) {
   if (f == F_AUTODNS) {
     conn_set_ignore_auto_dns(ed->work, family, !nm_setting_ip_config_get_ignore_auto_dns(s));
     ed->dirty = TRUE;
-    edit_menu(ed, (v4 ? 0 : F_COUNT) + f);
+    edit_menu(ed, act);
     return;
   }
   g_autofree char *cur = f == F_ADDR ? conn_addresses_str(s) : f == F_GW ? g_strdup(nm_setting_ip_config_get_gateway(s))
-                       : f == F_DNS ? conn_dns_str(s) : conn_search_str(s);
+                       : f == F_ROUTES ? conn_routes_str(s) : f == F_DNS ? conn_dns_str(s) : conn_search_str(s);
   const char *help =
-      f == F_ADDR ? (v4 ? "Comma separated, e.g. 192.168.1.10/24 (prefix defaults to /24). Empty = none."
-                        : "Comma separated, e.g. fd00::10/64 (prefix defaults to /64). Empty = none.")
-    : f == F_GW   ? (v4 ? "e.g. 192.168.1.1 — only used with manual addresses. Empty = none."
-                        : "e.g. fe80::1 — only used with manual addresses. Empty = none.")
-    : f == F_DNS  ? (v4 ? "Comma separated, e.g. 1.1.1.1, 9.9.9.9. Empty = only automatic DNS."
-                        : "Comma separated, e.g. 2606:4700:4700::1111. Empty = only automatic DNS.")
-                  : "Comma separated, e.g. lan, example.com (~example.com = route only). Empty = none.";
-  g_autofree char *title = g_strdup_printf("%s %s", v4 ? "IPv4" : "IPv6", f == F_ADDR ? "addresses" : f == F_GW ? "gateway"
-                                                                     : f == F_DNS ? "DNS servers" : "search domains");
-  ui_prompt(title, help, cur ? cur : "", FALSE, NULL, edit_prompt_cb, ed, NULL);
+      f == F_ADDR   ? (v4 ? "Comma separated, e.g. 192.168.1.10/24 (prefix defaults to /24). Empty = none."
+                          : "Comma separated, e.g. fd00::10/64 (prefix defaults to /64). Empty = none.")
+    : f == F_GW     ? (v4 ? "e.g. 192.168.1.1 — only used with manual addresses. Empty = none."
+                          : "e.g. fe80::1 — only used with manual addresses. Empty = none.")
+    : f == F_ROUTES ? (v4 ? "Comma separated: dest/prefix [via gateway] [metric n], e.g. 10.0.0.0/8 via 192.168.1.1"
+                          : "Comma separated: dest/prefix [via gateway] [metric n], e.g. fd10::/48 via fe80::1")
+    : f == F_DNS    ? (v4 ? "Comma separated, e.g. 1.1.1.1, 9.9.9.9. Empty = only automatic DNS."
+                          : "Comma separated, e.g. 2606:4700:4700::1111. Empty = only automatic DNS.")
+                    : "Comma separated, e.g. lan, example.com (~example.com = route only). Empty = none.";
+  static const char *names[] = {NULL, "addresses", "gateway", "routes", "DNS servers", "search domains"};
+  g_autofree char *title = g_strdup_printf("%s %s", v4 ? "IPv4" : "IPv6", names[f]);
+  edit_prompt(ed, title, help, cur);
 }
 
 static void edit_discard_cb(int idx, gpointer ud) {
@@ -471,7 +543,7 @@ static void edit_discard_cb(int idx, gpointer ud) {
     app_log(LOG_INFO, "Changes discarded");
     edit_free(ed);
   } else {
-    edit_menu(ed, 0);
+    edit_menu(ed, ed->act);
   }
 }
 
@@ -485,7 +557,7 @@ static void edit_save(Edit *ed, gboolean apply) {
   g_autoptr(GError) err = NULL;
   if (!conn_save(rc, ed->work, apply, &err)) {
     ui_info("Not saved", err->message, NULL);
-    edit_menu(ed, 0);
+    edit_menu(ed, ed->act);
     return;
   }
   edit_free(ed);
@@ -503,15 +575,15 @@ static void edit_cb(int idx, gpointer ud) {
     return;
   }
   int act = ed->acts[idx];
-  if (act < 2 * F_COUNT)
-    edit_field(ed, act < F_COUNT ? AF_INET : AF_INET6, act % F_COUNT);
+  if (act < E_SAVE_APPLY)
+    edit_field(ed, act);
   else if (act == E_SAVE_APPLY || act == E_SAVE)
     edit_save(ed, act == E_SAVE_APPLY);
   else
     edit_cb(-1, ed);
 }
 
-static void edit_menu(Edit *ed, int sel) {
+static void edit_menu(Edit *ed, int sel_act) {
   NMRemoteConnection *rc = conn_find(ed->uuid);
   if (!rc) {
     app_log(LOG_WARN, "The connection was deleted meanwhile");
@@ -520,12 +592,15 @@ static void edit_menu(Edit *ed, int sel) {
   }
   gboolean active = conn_active(NM_CONNECTION(rc)) != NULL;
   GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
-  int n = 0;
-  for (int fam = 0; fam < 2; fam++)
-    for (int f = 0; f < F_COUNT; f++) {
-      g_ptr_array_add(labels, field_label(ed, fam ? AF_INET6 : AF_INET, f));
-      ed->acts[n++] = fam * F_COUNT + f;
-    }
+  int n = 0, sel = 0;
+  for (int act = 0; act < E_SAVE_APPLY; act++) {
+    if (act == G_MTU && !conn_has_mtu(ed->work))
+      continue;
+    if (act == sel_act)
+      sel = n;
+    g_ptr_array_add(labels, row_label(ed, act));
+    ed->acts[n++] = act;
+  }
   if (active) {
     g_ptr_array_add(labels, g_strdup("Save and apply now"));
     ed->acts[n++] = E_SAVE_APPLY;
@@ -631,7 +706,7 @@ static void item_menu(const char *key) {
     if (rc) {
       items[n] = ac ? "Deactivate" : "Activate";
       m->acts[n++] = ac ? A_DISCONNECT : A_CONNECT;
-      items[n] = "Edit IP and DNS…";
+      items[n] = "Edit…";
       m->acts[n++] = A_EDIT;
       items[n] = "Delete…";
       m->acts[n++] = A_DELETE;
@@ -712,8 +787,10 @@ static void show_help(void) {
           "the password; NetworkManager's later requests (wrong password) ask here too\n"
           "S  share the selected network as a QR code (saved or open networks)\n"
           "h  connect to a hidden network    H  hotspot: start (name, password) · stop / show\n"
-          "Connections view: e  edit IPv4/IPv6 addresses, gateway, DNS (save + apply live)\n"
-          "c/d  activate / deactivate    X  delete\n"
+          "Connections view: e  edit autoconnect, priority, metered, MTU, IPv4/IPv6 addresses,\n"
+          "gateway, routes, DNS (save, or save and apply live)\n"
+          "c/d  activate / deactivate    X  delete    I  import a WireGuard .conf\n"
+          "WireGuard handshakes need root: allow `/usr/bin/wg show` in sudoers (NOPASSWD), then enable in o\n"
           "w  Wi-Fi on/off    1-3  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
@@ -723,6 +800,12 @@ static void show_help(void) {
 }
 
 /* ---------- input & loop ---------- */
+
+static void import_cb(const char *text, gpointer ud) {
+  (void)ud;
+  if (text && *text)
+    wg_import(text);
+}
 
 static void set_view(int v) {
   ui_set_view(v);
@@ -756,6 +839,11 @@ static void handle_key(const ncinput *ni) {
   case '?': show_help(); return;
   }
 
+  if (k == 'I' && ui_view() == V_CONNECTIONS) {
+    ui_prompt("Import WireGuard", "Path of a wg-quick .conf file (its name becomes the interface name):", "~/",
+              FALSE, NULL, import_cb, NULL, NULL);
+    return;
+  }
   const char *key = ui_selected_key();
   if (!key)
     return;

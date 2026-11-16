@@ -4,6 +4,7 @@
 #include "conn.h"
 #include "nm.h"
 #include "qr.h"
+#include "wg.h"
 #include "wifi.h"
 #include <stdarg.h>
 #include <sys/socket.h>
@@ -643,10 +644,73 @@ static void ip_setting_rows(Cursor *c, NMSettingIPConfig *s, const char *title) 
   g_autofree char *addrs = conn_addresses_str(s), *dns = conn_dns_str(s), *search_dom = conn_search_str(s);
   kv(c, "Addresses", C_TEXT, addrs);
   kv(c, "Gateway", C_TEXT, nm_setting_ip_config_get_gateway(s));
+  g_autofree char *routes = conn_routes_str(s);
+  kv(c, "Routes", C_TEXT, routes);
   kv(c, "DNS", C_TEXT, dns);
   kv(c, "Search", C_SUB, search_dom);
   if (nm_setting_ip_config_get_ignore_auto_dns(s))
     kv(c, "Auto DNS", C_YELLOW, "ignored (only the servers above)");
+}
+
+static char *ago(gint64 unix_time) {
+  gint64 s = g_get_real_time() / G_USEC_PER_SEC - unix_time;
+  return s < 120 ? g_strdup_printf("%llds ago", (long long)s) : s < 7200 ? g_strdup_printf("%lld min ago", (long long)s / 60)
+                 : g_strdup_printf("%lld h ago", (long long)s / 3600);
+}
+
+static char *traffic(guint64 rx, guint64 tx) {
+  g_autofree char *r = g_format_size_full(rx, G_FORMAT_SIZE_IEC_UNITS);
+  g_autofree char *t = g_format_size_full(tx, G_FORMAT_SIZE_IEC_UNITS);
+  return g_strdup_printf("↓ %s  ↑ %s", r, t);
+}
+
+/* configured peers from the settings; handshake and per-peer traffic from
+ * the kernel (root only, see wg.c) while active */
+static void wg_rows(Cursor *c, NMConnection *con, gboolean active) {
+  NMSettingWireGuard *s = NM_SETTING_WIREGUARD(nm_connection_get_setting(con, NM_TYPE_SETTING_WIREGUARD));
+  const char *iface = nm_connection_get_interface_name(con);
+  if (!s)
+    return;
+  section(c, "WireGuard");
+  g_autofree char *port = nm_setting_wireguard_get_listen_port(s)
+                              ? g_strdup_printf("%u", nm_setting_wireguard_get_listen_port(s)) : g_strdup("random");
+  kv(c, "Listen port", C_SUB, port);
+  guint64 rx, tx;
+  if (active && wg_iface_bytes(iface, &rx, &tx)) {
+    g_autofree char *t = traffic(rx, tx);
+    kv(c, "Transfer", C_TEXT, t);
+  }
+  if (active)
+    wg_refresh(iface);
+  for (guint i = 0; i < nm_setting_wireguard_get_peers_len(s); i++) {
+    NMWireGuardPeer *p = nm_setting_wireguard_get_peer(s, i);
+    g_autofree char *title = g_strdup_printf("Peer %u", i + 1);
+    section(c, title);
+    kv(c, "Public key", C_SUB, nm_wireguard_peer_get_public_key(p));
+    kv(c, "Endpoint", C_TEXT, nm_wireguard_peer_get_endpoint(p));
+    GString *ips = g_string_new(NULL);
+    for (guint j = 0; j < nm_wireguard_peer_get_allowed_ips_len(p); j++)
+      g_string_append_printf(ips, "%s%s", j ? ", " : "", nm_wireguard_peer_get_allowed_ip(p, j, NULL));
+    g_autofree char *ips_s = g_string_free(ips, FALSE);
+    kv(c, "Allowed IPs", C_TEXT, ips_s);
+    if (nm_wireguard_peer_get_persistent_keepalive(p)) {
+      g_autofree char *ka = g_strdup_printf("every %u s", nm_wireguard_peer_get_persistent_keepalive(p));
+      kv(c, "Keepalive", C_SUB, ka);
+    }
+    if (!active)
+      continue;
+    const WgPeer *st = wg_peer(iface, nm_wireguard_peer_get_public_key(p));
+    if (!st) {
+      kv(c, "Handshake", C_DIM, wg_status() ? wg_status() : "…");
+      continue;
+    }
+    /* WireGuard re-handshakes every 2 minutes while traffic flows */
+    g_autofree char *hs = st->handshake ? ago(st->handshake) : g_strdup("never");
+    gint64 age = g_get_real_time() / G_USEC_PER_SEC - st->handshake;
+    kv(c, "Handshake", !st->handshake ? C_RED : age > 180 ? C_YELLOW : C_GREEN, hs);
+    g_autofree char *t = traffic(st->rx, st->tx);
+    kv(c, "Transfer", C_TEXT, t);
+  }
 }
 
 static void conn_details(Cursor *c, NMRemoteConnection *rc) {
@@ -669,9 +733,16 @@ static void conn_details(Cursor *c, NMRemoteConnection *rc) {
     g_autofree char *auto_s = g_strdup_printf("%s · priority %d", nm_setting_connection_get_autoconnect(sc) ? "yes" : "no",
                                               nm_setting_connection_get_autoconnect_priority(sc));
     kv(c, "Autoconnect", C_TEXT, auto_s);
+    NMMetered m = nm_setting_connection_get_metered(sc);
+    kv(c, "Metered", m == NM_METERED_YES ? C_YELLOW : C_SUB, conn_metered_str(m));
+  }
+  if (conn_has_mtu(con)) {
+    g_autofree char *mtu = conn_mtu(con) ? g_strdup_printf("%u", conn_mtu(con)) : g_strdup("auto");
+    kv(c, "MTU", C_SUB, mtu);
   }
   kv(c, "UUID", C_DIM, nm_connection_get_uuid(con));
   kv(c, "File", C_DIM, nm_remote_connection_get_filename(rc));
+  wg_rows(c, con, ac != NULL);
   ip_setting_rows(c, nm_connection_get_setting_ip4_config(con), "IPv4");
   ip_setting_rows(c, nm_connection_get_setting_ip6_config(con), "IPv6");
 }
@@ -788,8 +859,8 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
   [V_CONNECTIONS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "activate", 'c'},       {"d", "deactivate", 'd'}},
-    {{"e", "edit IP/DNS", 'e'},    {"X", "delete", 'X'}},
-    {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
+    {{"e", "edit", 'e'},    {"X", "delete", 'X'}},
+    {{"I", "import WireGuard", 'I'}, {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
