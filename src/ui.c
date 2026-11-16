@@ -402,8 +402,11 @@ static void draw_list(int y, int x, int h, int w) {
   g_string_printf(t, " %s %d ", view_names[view], n);
   if (view == V_WIFI) {
     gint64 age = wifi_scan_age();
+    g_autofree char *hs = wifi_hotspot_active() ? wifi_hotspot_ssid() : NULL;
     if (!wifi_enabled())
       g_string_append(t, "· off ");
+    else if (hs)
+      g_string_append_printf(t, "· hotspot %s on ", hs);
     else if (age >= 0)
       g_string_append_printf(t, age < 60 ? "· scanned %llds ago " : "· scanned %lld min ago ",
                              (long long)(age < 60 ? age : age / 60));
@@ -675,6 +678,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "connect", 'c'},        {"d", "disconnect", 'd'}},
     {{"s", "scan", 's'},           {"f", "forget", 'f'}},
+    {{"h", "hidden", 'h'},         {"H", "hotspot", 'H'}},
     {{"w", "Wi-Fi on/off", 'w'},   {"⇥", "view", NCKEY_TAB}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},

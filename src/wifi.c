@@ -274,3 +274,193 @@ void wifi_forget(const char *ssid) {
   if (!n)
     app_log(LOG_INFO, "%s is not saved", ssid);
 }
+
+/* ---------- hidden networks ---------- */
+
+/* first Wi-Fi device that can connect */
+static NMDevice *usable_device(guint32 need_caps) {
+  const GPtrArray *devs = net_devices();
+  for (guint i = 0; devs && i < devs->len; i++) {
+    NMDevice *d = devs->pdata[i];
+    if (NM_IS_DEVICE_WIFI(d) && nm_device_get_state(d) > NM_DEVICE_STATE_UNAVAILABLE &&
+        (nm_device_wifi_get_capabilities(NM_DEVICE_WIFI(d)) & need_caps) == need_caps)
+      return d;
+  }
+  return NULL;
+}
+
+static NMSetting *security_setting(const char *key_mgmt, const char *password) {
+  NMSetting *s = nm_setting_wireless_security_new();
+  g_object_set(s, NM_SETTING_WIRELESS_SECURITY_KEY_MGMT, key_mgmt, NULL);
+  if (password)
+    g_object_set(s, NM_SETTING_WIRELESS_SECURITY_PSK, password, NULL);
+  return s;
+}
+
+void wifi_connect_hidden(const char *ssid, NetSec sec, const char *password) {
+  NMDevice *d = usable_device(0);
+  if (!d) {
+    app_log(LOG_WARN, "No usable Wi-Fi device");
+    return;
+  }
+  g_autoptr(GBytes) ssid_b = g_bytes_new(ssid, strlen(ssid));
+  g_autoptr(NMConnection) c = nm_simple_connection_new();
+  NMSetting *w = nm_setting_wireless_new();
+  g_object_set(w, NM_SETTING_WIRELESS_SSID, ssid_b, NM_SETTING_WIRELESS_HIDDEN, TRUE, NULL);
+  nm_connection_add_setting(c, w);
+  if (sec == SEC_PSK || sec == SEC_SAE)
+    nm_connection_add_setting(c, security_setting(sec == SEC_SAE ? "sae" : "wpa-psk", password));
+  app_log(LOG_INFO, "Connecting to hidden network %s…", ssid);
+  nm_client_add_and_activate_connection_async(net_client(), c, d, NULL, NULL, added_cb, g_strdup(ssid));
+}
+
+/* ---------- hotspot ---------- */
+
+#define HOTSPOT_ID "Hotspot" /* same name as GNOME Settings and nmcli use, so all reuse it */
+
+static gboolean is_ap(NMConnection *c) {
+  NMSettingWireless *w = nm_connection_get_setting_wireless(c);
+  return w && g_strcmp0(nm_setting_wireless_get_mode(w), NM_SETTING_WIRELESS_MODE_AP) == 0;
+}
+
+NMActiveConnection *wifi_hotspot_active(void) {
+  NMClient *c = net_client();
+  const GPtrArray *acs = c ? nm_client_get_active_connections(c) : NULL;
+  for (guint i = 0; acs && i < acs->len; i++) {
+    NMRemoteConnection *rc = nm_active_connection_get_connection(acs->pdata[i]);
+    if (rc && is_ap(NM_CONNECTION(rc)))
+      return acs->pdata[i];
+  }
+  return NULL;
+}
+
+/* saved hotspot connection to reuse, or NULL */
+static NMRemoteConnection *hotspot_saved(void) {
+  NMClient *c = net_client();
+  const GPtrArray *conns = c ? nm_client_get_connections(c) : NULL;
+  for (guint i = 0; conns && i < conns->len; i++)
+    if (is_ap(conns->pdata[i]) && g_strcmp0(nm_connection_get_id(conns->pdata[i]), HOTSPOT_ID) == 0)
+      return conns->pdata[i];
+  return NULL;
+}
+
+char *wifi_hotspot_ssid(void) {
+  NMActiveConnection *ac = wifi_hotspot_active();
+  NMRemoteConnection *rc = ac ? nm_active_connection_get_connection(ac) : hotspot_saved();
+  NMSettingWireless *w = rc ? nm_connection_get_setting_wireless(NM_CONNECTION(rc)) : NULL;
+  return w ? ssid_str(nm_setting_wireless_get_ssid(w)) : NULL;
+}
+
+gboolean wifi_can_hotspot(void) {
+  return usable_device(NM_WIFI_DEVICE_CAP_AP) != NULL;
+}
+
+/* WPA2 access point on 2.4 GHz (5 GHz AP mode is often not allowed by the
+ * regulatory domain) that shares this machine's connection (NAT + DHCP) */
+static NMConnection *hotspot_connection(const char *ssid, const char *password) {
+  NMConnection *c = nm_simple_connection_new();
+  NMSetting *s = nm_setting_connection_new();
+  g_object_set(s, NM_SETTING_CONNECTION_ID, HOTSPOT_ID, NM_SETTING_CONNECTION_TYPE,
+               NM_SETTING_WIRELESS_SETTING_NAME, NM_SETTING_CONNECTION_AUTOCONNECT, FALSE, NULL);
+  nm_connection_add_setting(c, s);
+  g_autoptr(GBytes) ssid_b = g_bytes_new(ssid, strlen(ssid));
+  s = nm_setting_wireless_new();
+  g_object_set(s, NM_SETTING_WIRELESS_SSID, ssid_b, NM_SETTING_WIRELESS_MODE, NM_SETTING_WIRELESS_MODE_AP,
+               NM_SETTING_WIRELESS_BAND, "bg", NULL);
+  nm_connection_add_setting(c, s);
+  s = security_setting("wpa-psk", password);
+  nm_setting_wireless_security_add_proto(NM_SETTING_WIRELESS_SECURITY(s), "rsn");
+  nm_setting_wireless_security_add_pairwise(NM_SETTING_WIRELESS_SECURITY(s), "ccmp");
+  nm_setting_wireless_security_add_group(NM_SETTING_WIRELESS_SECURITY(s), "ccmp");
+  nm_connection_add_setting(c, s);
+  s = nm_setting_ip4_config_new();
+  g_object_set(s, NM_SETTING_IP_CONFIG_METHOD, NM_SETTING_IP4_CONFIG_METHOD_SHARED, NULL);
+  nm_connection_add_setting(c, s);
+  s = nm_setting_ip6_config_new();
+  g_object_set(s, NM_SETTING_IP_CONFIG_METHOD, NM_SETTING_IP6_CONFIG_METHOD_IGNORE, NULL);
+  nm_connection_add_setting(c, s);
+  return c;
+}
+
+static void hotspot_updated_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  g_autofree char *ssid = ud;
+  g_autoptr(GError) err = NULL;
+  g_autoptr(GVariant) r = nm_remote_connection_update2_finish(NM_REMOTE_CONNECTION(src), res, &err);
+  NMDevice *d = usable_device(NM_WIFI_DEVICE_CAP_AP);
+  if (!r)
+    app_log(LOG_ERR, "Hotspot: saving settings failed: %s", err->message);
+  else if (!d)
+    app_log(LOG_WARN, "Hotspot: no Wi-Fi device with access point support");
+  else
+    nm_client_activate_connection_async(net_client(), NM_CONNECTION(src), d, NULL, NULL, activated_cb,
+                                        g_steal_pointer(&ssid));
+}
+
+void wifi_hotspot_start(const char *ssid, const char *password) {
+  NMDevice *d = usable_device(NM_WIFI_DEVICE_CAP_AP);
+  if (!d) {
+    app_log(LOG_WARN, "Hotspot: no Wi-Fi device with access point support");
+    return;
+  }
+  g_autoptr(NMConnection) c = hotspot_connection(ssid, password);
+  app_log(LOG_INFO, "Starting hotspot %s on %s…", ssid, nm_device_get_iface(d));
+  NMRemoteConnection *saved = hotspot_saved();
+  if (saved) { /* keep its UUID: replace the settings, then activate */
+    NMSettingConnection *sc = nm_connection_get_setting_connection(c);
+    g_object_set(sc, NM_SETTING_CONNECTION_UUID, nm_connection_get_uuid(NM_CONNECTION(saved)), NULL);
+    nm_remote_connection_update2(saved, nm_connection_to_dbus(c, NM_CONNECTION_SERIALIZE_ALL),
+                                 NM_SETTINGS_UPDATE2_FLAG_TO_DISK, NULL, NULL, hotspot_updated_cb, g_strdup(ssid));
+    return;
+  }
+  NMSettingConnection *sc = nm_connection_get_setting_connection(c);
+  g_autofree char *uuid = nm_utils_uuid_generate();
+  g_object_set(sc, NM_SETTING_CONNECTION_UUID, uuid, NULL);
+  nm_client_add_and_activate_connection_async(net_client(), c, d, NULL, NULL, added_cb, g_strdup(ssid));
+}
+
+static void deactivated_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  (void)ud;
+  g_autoptr(GError) err = NULL;
+  if (nm_client_deactivate_connection_finish(NM_CLIENT(src), res, &err))
+    app_log(LOG_OK, "Hotspot stopped");
+  else
+    app_log(LOG_ERR, "Stopping hotspot failed: %s", err->message);
+}
+
+void wifi_hotspot_stop(void) {
+  NMActiveConnection *ac = wifi_hotspot_active();
+  if (ac)
+    nm_client_deactivate_connection_async(net_client(), ac, NULL, deactivated_cb, NULL);
+}
+
+typedef struct {
+  WifiSecretCb cb;
+  gpointer ud;
+} SecretReq;
+
+static void secrets_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  SecretReq *r = ud;
+  g_autoptr(GError) err = NULL;
+  g_autoptr(GVariant) v = nm_remote_connection_get_secrets_finish(NM_REMOTE_CONNECTION(src), res, &err);
+  const char *psk = NULL;
+  g_autoptr(GVariant) sec = v ? g_variant_lookup_value(v, NM_SETTING_WIRELESS_SECURITY_SETTING_NAME, NULL) : NULL;
+  if (sec)
+    g_variant_lookup(sec, NM_SETTING_WIRELESS_SECURITY_PSK, "&s", &psk);
+  if (err)
+    app_log(LOG_WARN, "Reading hotspot password failed: %s", err->message);
+  r->cb(psk, r->ud);
+  g_free(r);
+}
+
+void wifi_hotspot_password(WifiSecretCb cb, gpointer ud) {
+  NMActiveConnection *ac = wifi_hotspot_active();
+  NMRemoteConnection *rc = ac ? nm_active_connection_get_connection(ac) : hotspot_saved();
+  if (!rc) {
+    cb(NULL, ud);
+    return;
+  }
+  SecretReq *r = g_new0(SecretReq, 1);
+  r->cb = cb;
+  r->ud = ud;
+  nm_remote_connection_get_secrets_async(rc, NM_SETTING_WIRELESS_SECURITY_SETTING_NAME, NULL, secrets_cb, r);
+}

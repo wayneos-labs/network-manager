@@ -10,6 +10,8 @@
 #include <glib/gstdio.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 #define MAX_LOG 300
@@ -142,6 +144,159 @@ static void connect_ap(const NetAp *a) {
     wifi_connect(a, NULL);
 }
 
+/* ---------- hidden network: name → security → password ---------- */
+
+typedef struct {
+  char *ssid;
+  NetSec sec;
+} Hidden;
+
+static void hidden_free(Hidden *h) {
+  g_free(h->ssid);
+  g_free(h);
+}
+
+static const struct { const char *label; NetSec sec; } hidden_secs[] = {
+  {"WPA/WPA2 Personal", SEC_PSK},
+  {"WPA3 Personal", SEC_SAE},
+  {"Open (no password)", SEC_OPEN},
+};
+
+static void hidden_password(Hidden *h, const char *note);
+
+static void hidden_password_cb(const char *text, gpointer ud) {
+  Hidden *h = ud;
+  if (!text)
+    return;
+  glong len = g_utf8_strlen(text, -1);
+  if (len < 8 || len > 64) {
+    Hidden *again = g_new0(Hidden, 1);
+    again->ssid = g_strdup(h->ssid);
+    again->sec = h->sec;
+    hidden_password(again, "Wi-Fi passwords have 8 to 63 characters (or 64 hex digits).");
+    return;
+  }
+  wifi_connect_hidden(h->ssid, h->sec, text);
+}
+
+/* takes h */
+static void hidden_password(Hidden *h, const char *note) {
+  g_autofree char *msg = g_strdup_printf("%s%sPassword for “%s”:", note ? note : "", note ? "\n" : "", h->ssid);
+  ui_secret("Hidden network", msg, NULL, hidden_password_cb, h, (GDestroyNotify)hidden_free);
+}
+
+static void hidden_sec_cb(int idx, gpointer ud) {
+  if (idx < 0)
+    return;
+  NetSec sec = hidden_secs[idx].sec;
+  if (sec == SEC_OPEN) {
+    wifi_connect_hidden(ud, sec, NULL);
+    return;
+  }
+  Hidden *h = g_new0(Hidden, 1);
+  h->ssid = g_strdup(ud);
+  h->sec = sec;
+  hidden_password(h, NULL);
+}
+
+static void hidden_ssid_cb(const char *text, gpointer ud) {
+  (void)ud;
+  if (!text || !*text)
+    return;
+  if (strlen(text) > 32) {
+    app_log(LOG_WARN, "Network names have at most 32 bytes");
+    return;
+  }
+  char *items[G_N_ELEMENTS(hidden_secs) + 1] = {NULL};
+  for (guint i = 0; i < G_N_ELEMENTS(hidden_secs); i++)
+    items[i] = (char *)hidden_secs[i].label;
+  g_autofree char *msg = g_strdup_printf("Security of “%s”:", text);
+  ui_menu("Hidden network", msg, items, 0, NULL, hidden_sec_cb, g_strdup(text), g_free);
+}
+
+static void hidden_connect(void) {
+  ui_prompt("Hidden network", "Network name (SSID):", "", FALSE, NULL, hidden_ssid_cb, NULL, NULL);
+}
+
+/* ---------- hotspot: name → password → start; or stop / show ---------- */
+
+/* 12 characters without look-alikes (0/O, 1/l/I) */
+static char *random_password(void) {
+  static const char set[] = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  guint8 rnd[12];
+  if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd)
+    return g_strdup("");
+  char *pw = g_malloc(sizeof rnd + 1);
+  for (gsize i = 0; i < sizeof rnd; i++)
+    pw[i] = set[rnd[i] % (sizeof set - 1)];
+  pw[sizeof rnd] = '\0';
+  return pw;
+}
+
+static void hotspot_password_cb(const char *text, gpointer ud) {
+  const char *ssid = ud;
+  if (!text)
+    return;
+  glong len = g_utf8_strlen(text, -1);
+  if (len < 8 || len > 63) {
+    app_log(LOG_WARN, "Hotspot passwords have 8 to 63 characters");
+    return;
+  }
+  wifi_hotspot_start(ssid, text);
+  g_autofree char *msg = g_strdup_printf("Network: %s\nPassword: %s\n\nThis machine's connection is shared with "
+                                         "devices that join. Wi-Fi client connections stop while it runs.",
+                                         ssid, text);
+  ui_info("Hotspot", msg, NULL);
+}
+
+static void hotspot_ssid_cb(const char *text, gpointer ud) {
+  (void)ud;
+  if (!text || !*text)
+    return;
+  if (strlen(text) > 32) {
+    app_log(LOG_WARN, "Network names have at most 32 bytes");
+    return;
+  }
+  g_autofree char *pw = random_password();
+  ui_prompt("Hotspot", "Password (8–63 characters, shown so you can share it):", pw, FALSE, NULL,
+            hotspot_password_cb, g_strdup(text), g_free);
+}
+
+static void hotspot_show_cb(const char *psk, gpointer ud) {
+  (void)ud;
+  g_autofree char *ssid = wifi_hotspot_ssid();
+  g_autofree char *msg = g_strdup_printf("Network: %s\nPassword: %s", ssid ? ssid : "?", psk ? psk : "(not readable)");
+  ui_info("Hotspot", msg, NULL);
+}
+
+enum { H_STOP, H_SHOW };
+
+static void hotspot_menu_cb(int idx, gpointer ud) {
+  (void)ud;
+  if (idx == H_STOP)
+    wifi_hotspot_stop();
+  else if (idx == H_SHOW)
+    wifi_hotspot_password(hotspot_show_cb, NULL);
+}
+
+static void hotspot(void) {
+  if (wifi_hotspot_active()) {
+    g_autofree char *ssid = wifi_hotspot_ssid();
+    g_autofree char *msg = g_strdup_printf("Hotspot “%s” is running.", ssid ? ssid : "?");
+    char *items[] = {"Stop hotspot", "Show name and password", NULL};
+    ui_menu("Hotspot", msg, items, 0, NULL, hotspot_menu_cb, NULL, NULL);
+    return;
+  }
+  if (!wifi_can_hotspot()) {
+    app_log(LOG_WARN, wifi_enabled() ? "Hotspot: no usable Wi-Fi device with access point support"
+                                     : "Hotspot: Wi-Fi is off (w)");
+    return;
+  }
+  g_autofree char *saved = wifi_hotspot_ssid();
+  ui_prompt("Hotspot", "Network name (SSID) for the hotspot:", saved ? saved : g_get_host_name(), FALSE, NULL,
+            hotspot_ssid_cb, NULL, NULL);
+}
+
 static void forget_cb(int idx, gpointer ud) {
   if (idx == 0)
     wifi_forget(ud);
@@ -272,6 +427,7 @@ static void show_help(void) {
           "⏎/␣  menu    c  connect    d  disconnect    (selected device or network)\n"
           "Wi-Fi view: s  scan    f  forget a saved network    new secured networks ask for\n"
           "the password; NetworkManager's later requests (wrong password) ask here too\n"
+          "h  connect to a hidden network    H  hotspot: start (name, password) · stop / show\n"
           "w  Wi-Fi on/off    1-2  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
@@ -307,6 +463,8 @@ static void handle_key(const ncinput *ni) {
   case 'o': settings_menu(0); return;
   case 'w': wifi_set_enabled(!wifi_enabled()); return;
   case 's': wifi_scan(); return;
+  case 'h': hidden_connect(); return;
+  case 'H': hotspot(); return;
   case '/': ui_prompt("Search", "Filter by name, type or connection:", "", FALSE, NULL, search_cb, NULL, NULL); return;
   case NCKEY_ESC: ui_set_search(NULL); return;
   case '?': show_help(); return;
