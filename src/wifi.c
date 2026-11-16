@@ -2,6 +2,7 @@
 #include "app.h"
 #include "nm.h"
 #include <string.h>
+#include <sys/random.h>
 
 static char *ssid_str(GBytes *b) {
   return b ? nm_utils_ssid_to_utf8(g_bytes_get_data(b, NULL), g_bytes_get_size(b)) : NULL;
@@ -466,4 +467,37 @@ void wifi_saved_password(NMRemoteConnection *rc, WifiSecretCb cb, gpointer ud) {
 void wifi_hotspot_password(WifiSecretCb cb, gpointer ud) {
   NMActiveConnection *ac = wifi_hotspot_active();
   wifi_saved_password(ac ? nm_active_connection_get_connection(ac) : hotspot_saved(), cb, ud);
+}
+
+/* ---------- helpers ---------- */
+
+/* 12 characters without look-alikes (0/O, 1/l/I) */
+char *wifi_random_password(void) {
+  static const char set[] = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  guint8 rnd[12];
+  if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd)
+    return g_strdup("");
+  char *pw = g_malloc(sizeof rnd + 1);
+  for (gsize i = 0; i < sizeof rnd; i++)
+    pw[i] = set[rnd[i] % (sizeof set - 1)];
+  pw[sizeof rnd] = '\0';
+  return pw;
+}
+
+/* tray: the saved hotspot as it is, or a new one named after the host */
+void wifi_hotspot_resume(void) {
+  NMRemoteConnection *saved = hotspot_saved();
+  NMDevice *d = usable_device(NM_WIFI_DEVICE_CAP_AP);
+  if (!d) {
+    app_log(LOG_WARN, "Hotspot: no usable Wi-Fi device with access point support");
+    return;
+  }
+  if (!saved) {
+    g_autofree char *pw = wifi_random_password();
+    wifi_hotspot_start(g_get_host_name(), pw);
+    return;
+  }
+  app_log(LOG_INFO, "Starting hotspot…");
+  nm_client_activate_connection_async(net_client(), NM_CONNECTION(saved), d, NULL, NULL, activated_cb,
+                                      g_strdup(HOTSPOT_ID));
 }

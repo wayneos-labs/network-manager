@@ -1,6 +1,7 @@
 #include "app.h"
 #include "config.h"
 #include "agent.h"
+#include "conn.h"
 #include "nm.h"
 #include "qr.h"
 #include "tray.h"
@@ -12,7 +13,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/random.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define MAX_LOG 300
@@ -277,19 +278,6 @@ static void share_ap(const NetAp *a) {
 
 /* ---------- hotspot: name → password → start; or stop / show ---------- */
 
-/* 12 characters without look-alikes (0/O, 1/l/I) */
-static char *random_password(void) {
-  static const char set[] = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  guint8 rnd[12];
-  if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd)
-    return g_strdup("");
-  char *pw = g_malloc(sizeof rnd + 1);
-  for (gsize i = 0; i < sizeof rnd; i++)
-    pw[i] = set[rnd[i] % (sizeof set - 1)];
-  pw[sizeof rnd] = '\0';
-  return pw;
-}
-
 static void hotspot_password_cb(const char *text, gpointer ud) {
   const char *ssid = ud;
   if (!text)
@@ -314,7 +302,7 @@ static void hotspot_ssid_cb(const char *text, gpointer ud) {
     app_log(LOG_WARN, "Network names have at most 32 bytes");
     return;
   }
-  g_autofree char *pw = random_password();
+  g_autofree char *pw = wifi_random_password();
   ui_prompt("Hotspot", "Password (8–63 characters, shown so you can share it):", pw, FALSE, NULL,
             hotspot_password_cb, g_strdup(text), g_free);
 }
@@ -373,9 +361,212 @@ static void forget_ap(const NetAp *a) {
   ui_menu("Forget network", msg, items, 1, NULL, forget_cb, g_strdup(a->ssid), g_free);
 }
 
+/* ---------- connection IP / DNS editor ----------
+ * One menu for both families; every change goes to a copy of the saved
+ * connection, which is written back on "Save". */
+
+enum { F_METHOD, F_ADDR, F_GW, F_DNS, F_SEARCH, F_AUTODNS, F_COUNT };
+enum { E_SAVE_APPLY = 2 * F_COUNT, E_SAVE, E_DISCARD };
+
+typedef struct {
+  char *uuid;
+  NMConnection *work; /* edited copy */
+  gboolean dirty;
+  int family, field;  /* field being changed by an open prompt / submenu */
+  int acts[2 * F_COUNT + 3];
+} Edit;
+
+static void edit_free(Edit *ed) {
+  g_free(ed->uuid);
+  g_object_unref(ed->work);
+  g_free(ed);
+}
+
+static void edit_menu(Edit *ed, int sel);
+
+static char *field_label(Edit *ed, int family, int f) {
+  NMSettingIPConfig *s = conn_ip(ed->work, family);
+  const char *fam = family == AF_INET ? "IPv4" : "IPv6";
+  g_autofree char *v = NULL;
+  switch (f) {
+  case F_METHOD: v = g_strdup(nm_setting_ip_config_get_method(s) ? nm_setting_ip_config_get_method(s) : "auto"); break;
+  case F_ADDR: v = conn_addresses_str(s); break;
+  case F_GW: v = g_strdup(nm_setting_ip_config_get_gateway(s)); break;
+  case F_DNS: v = conn_dns_str(s); break;
+  case F_SEARCH: v = conn_search_str(s); break;
+  case F_AUTODNS: v = g_strdup(nm_setting_ip_config_get_ignore_auto_dns(s) ? "ignored" : "used"); break;
+  }
+  static const char *names[] = {"method", "addresses", "gateway", "DNS servers", "search domains", "automatic DNS"};
+  return g_strdup_printf("%s %-15s %s", fam, names[f], v && *v ? v : "—");
+}
+
+static void edit_prompt_cb(const char *text, gpointer ud) {
+  Edit *ed = ud;
+  int sel = (ed->family == AF_INET ? 0 : F_COUNT) + ed->field;
+  if (text) {
+    g_autoptr(GError) err = NULL;
+    gboolean ok = ed->field == F_ADDR  ? conn_set_addresses(ed->work, ed->family, text, &err)
+                : ed->field == F_GW    ? conn_set_gateway(ed->work, ed->family, text, &err)
+                : ed->field == F_DNS   ? conn_set_dns(ed->work, ed->family, text, &err)
+                                       : conn_set_search(ed->work, ed->family, text, &err);
+    if (ok)
+      ed->dirty = TRUE;
+    else
+      app_log(LOG_WARN, "%s", err->message);
+  }
+  edit_menu(ed, sel);
+}
+
+static void edit_method_cb(int idx, gpointer ud) {
+  Edit *ed = ud;
+  if (idx >= 0) {
+    conn_set_method(ed->work, ed->family, conn_methods(ed->family)[idx]);
+    ed->dirty = TRUE;
+  }
+  edit_menu(ed, (ed->family == AF_INET ? 0 : F_COUNT) + F_METHOD);
+}
+
+static void edit_field(Edit *ed, int family, int f) {
+  ed->family = family;
+  ed->field = f;
+  NMSettingIPConfig *s = conn_ip(ed->work, family);
+  gboolean v4 = family == AF_INET;
+  if (f == F_METHOD) {
+    const char *const *m = conn_methods(family);
+    const char *cur = nm_setting_ip_config_get_method(s);
+    int sel = 0;
+    for (int i = 0; m[i]; i++)
+      if (g_strcmp0(m[i], cur) == 0)
+        sel = i;
+    ui_menu(v4 ? "IPv4 method" : "IPv6 method",
+            v4 ? "auto = DHCP · manual = fixed addresses · shared = share this connection with others"
+               : "auto = SLAAC (+DHCPv6) · manual = fixed addresses · ignore = leave IPv6 alone",
+            (char **)m, sel, NULL, edit_method_cb, ed, NULL);
+    return;
+  }
+  if (f == F_AUTODNS) {
+    conn_set_ignore_auto_dns(ed->work, family, !nm_setting_ip_config_get_ignore_auto_dns(s));
+    ed->dirty = TRUE;
+    edit_menu(ed, (v4 ? 0 : F_COUNT) + f);
+    return;
+  }
+  g_autofree char *cur = f == F_ADDR ? conn_addresses_str(s) : f == F_GW ? g_strdup(nm_setting_ip_config_get_gateway(s))
+                       : f == F_DNS ? conn_dns_str(s) : conn_search_str(s);
+  const char *help =
+      f == F_ADDR ? (v4 ? "Comma separated, e.g. 192.168.1.10/24 (prefix defaults to /24). Empty = none."
+                        : "Comma separated, e.g. fd00::10/64 (prefix defaults to /64). Empty = none.")
+    : f == F_GW   ? (v4 ? "e.g. 192.168.1.1 — only used with manual addresses. Empty = none."
+                        : "e.g. fe80::1 — only used with manual addresses. Empty = none.")
+    : f == F_DNS  ? (v4 ? "Comma separated, e.g. 1.1.1.1, 9.9.9.9. Empty = only automatic DNS."
+                        : "Comma separated, e.g. 2606:4700:4700::1111. Empty = only automatic DNS.")
+                  : "Comma separated, e.g. lan, example.com (~example.com = route only). Empty = none.";
+  g_autofree char *title = g_strdup_printf("%s %s", v4 ? "IPv4" : "IPv6", f == F_ADDR ? "addresses" : f == F_GW ? "gateway"
+                                                                     : f == F_DNS ? "DNS servers" : "search domains");
+  ui_prompt(title, help, cur ? cur : "", FALSE, NULL, edit_prompt_cb, ed, NULL);
+}
+
+static void edit_discard_cb(int idx, gpointer ud) {
+  Edit *ed = ud;
+  if (idx == 0) {
+    app_log(LOG_INFO, "Changes discarded");
+    edit_free(ed);
+  } else {
+    edit_menu(ed, 0);
+  }
+}
+
+static void edit_save(Edit *ed, gboolean apply) {
+  NMRemoteConnection *rc = conn_find(ed->uuid);
+  if (!rc) {
+    app_log(LOG_WARN, "The connection was deleted meanwhile");
+    edit_free(ed);
+    return;
+  }
+  g_autoptr(GError) err = NULL;
+  if (!conn_save(rc, ed->work, apply, &err)) {
+    ui_info("Not saved", err->message, NULL);
+    edit_menu(ed, 0);
+    return;
+  }
+  edit_free(ed);
+}
+
+static void edit_cb(int idx, gpointer ud) {
+  Edit *ed = ud;
+  if (idx < 0) {
+    if (!ed->dirty) {
+      edit_free(ed);
+      return;
+    }
+    char *items[] = {"Discard changes", "Keep editing", NULL};
+    ui_menu("Unsaved changes", "Discard the changes to this connection?", items, 1, NULL, edit_discard_cb, ed, NULL);
+    return;
+  }
+  int act = ed->acts[idx];
+  if (act < 2 * F_COUNT)
+    edit_field(ed, act < F_COUNT ? AF_INET : AF_INET6, act % F_COUNT);
+  else if (act == E_SAVE_APPLY || act == E_SAVE)
+    edit_save(ed, act == E_SAVE_APPLY);
+  else
+    edit_cb(-1, ed);
+}
+
+static void edit_menu(Edit *ed, int sel) {
+  NMRemoteConnection *rc = conn_find(ed->uuid);
+  if (!rc) {
+    app_log(LOG_WARN, "The connection was deleted meanwhile");
+    edit_free(ed);
+    return;
+  }
+  gboolean active = conn_active(NM_CONNECTION(rc)) != NULL;
+  GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
+  int n = 0;
+  for (int fam = 0; fam < 2; fam++)
+    for (int f = 0; f < F_COUNT; f++) {
+      g_ptr_array_add(labels, field_label(ed, fam ? AF_INET6 : AF_INET, f));
+      ed->acts[n++] = fam * F_COUNT + f;
+    }
+  if (active) {
+    g_ptr_array_add(labels, g_strdup("Save and apply now"));
+    ed->acts[n++] = E_SAVE_APPLY;
+  }
+  g_ptr_array_add(labels, g_strdup(active ? "Save (applies on next connect)" : "Save"));
+  ed->acts[n++] = E_SAVE;
+  g_ptr_array_add(labels, g_strdup("Discard"));
+  ed->acts[n++] = E_DISCARD;
+  g_ptr_array_add(labels, NULL);
+  g_autofree char *title = g_strdup_printf("Edit %s", nm_connection_get_id(NM_CONNECTION(rc)));
+  ui_menu(title, ed->dirty ? "● unsaved changes" : "⏎ change a value", (char **)labels->pdata, sel, NULL, edit_cb, ed,
+          NULL);
+  g_ptr_array_unref(labels);
+}
+
+static void edit_conn(NMRemoteConnection *rc) {
+  Edit *ed = g_new0(Edit, 1);
+  ed->uuid = g_strdup(nm_connection_get_uuid(NM_CONNECTION(rc)));
+  ed->work = nm_simple_connection_new_clone(NM_CONNECTION(rc));
+  edit_menu(ed, 0);
+}
+
+/* ---------- connection actions ---------- */
+
+static void delete_cb(int idx, gpointer ud) {
+  NMRemoteConnection *rc = conn_find(ud);
+  if (idx == 0 && rc)
+    conn_delete(rc);
+}
+
+static void delete_conn(NMRemoteConnection *rc) {
+  NMConnection *c = NM_CONNECTION(rc);
+  g_autofree char *msg = g_strdup_printf("Delete the connection “%s” (%s)?%s", nm_connection_get_id(c),
+                                         conn_type_label(c), conn_active(c) ? " It is active and will disconnect." : "");
+  char *items[] = {"Delete", "Cancel", NULL};
+  ui_menu("Delete connection", msg, items, 1, NULL, delete_cb, g_strdup(nm_connection_get_uuid(c)), g_free);
+}
+
 /* ---------- item menu (device or network) ---------- */
 
-enum { A_CONNECT, A_DISCONNECT, A_FORGET, A_SHARE };
+enum { A_CONNECT, A_DISCONNECT, A_FORGET, A_SHARE, A_EDIT, A_DELETE };
 
 typedef struct {
   int view;
@@ -392,6 +583,18 @@ static void act_menu_cb(int idx, gpointer ud) {
   ActMenu *m = ud;
   if (idx < 0)
     return;
+  if (m->view == V_CONNECTIONS) {
+    NMRemoteConnection *rc = conn_find(m->key);
+    if (!rc)
+      return;
+    switch (m->acts[idx]) {
+    case A_CONNECT: conn_activate(rc); break;
+    case A_DISCONNECT: conn_deactivate(rc); break;
+    case A_EDIT: edit_conn(rc); break;
+    case A_DELETE: delete_conn(rc); break;
+    }
+    return;
+  }
   if (m->view == V_DEVICES) {
     NMDevice *d = net_device(m->key);
     if (d && m->acts[idx] == A_CONNECT)
@@ -421,7 +624,19 @@ static void item_menu(const char *key) {
   int n = 0;
   const char *text = NULL;
   g_autoptr(NetAp) a = NULL;
-  if (m->view == V_DEVICES) {
+  if (m->view == V_CONNECTIONS) {
+    NMRemoteConnection *rc = conn_find(key);
+    NMActiveConnection *ac = rc ? conn_active(NM_CONNECTION(rc)) : NULL;
+    text = rc ? conn_type_label(NM_CONNECTION(rc)) : NULL;
+    if (rc) {
+      items[n] = ac ? "Deactivate" : "Activate";
+      m->acts[n++] = ac ? A_DISCONNECT : A_CONNECT;
+      items[n] = "Edit IP and DNS…";
+      m->acts[n++] = A_EDIT;
+      items[n] = "Delete…";
+      m->acts[n++] = A_DELETE;
+    }
+  } else if (m->view == V_DEVICES) {
     NMDevice *d = net_device(key);
     NMDeviceState s = d ? nm_device_get_state(d) : NM_DEVICE_STATE_UNKNOWN;
     text = d ? net_dev_state(d) : NULL;
@@ -457,7 +672,9 @@ static void item_menu(const char *key) {
     act_menu_free(m);
     return;
   }
-  ui_menu(key, text, items, 0, NULL, act_menu_cb, m, (GDestroyNotify)act_menu_free);
+  NMRemoteConnection *rc = m->view == V_CONNECTIONS ? conn_find(key) : NULL;
+  const char *title = rc ? nm_connection_get_id(NM_CONNECTION(rc)) : key;
+  ui_menu(title, text, items, 0, NULL, act_menu_cb, m, (GDestroyNotify)act_menu_free);
 }
 
 /* ---------- settings ---------- */
@@ -495,7 +712,9 @@ static void show_help(void) {
           "the password; NetworkManager's later requests (wrong password) ask here too\n"
           "S  share the selected network as a QR code (saved or open networks)\n"
           "h  connect to a hidden network    H  hotspot: start (name, password) · stop / show\n"
-          "w  Wi-Fi on/off    1-2  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
+          "Connections view: e  edit IPv4/IPv6 addresses, gateway, DNS (save + apply live)\n"
+          "c/d  activate / deactivate    X  delete\n"
+          "w  Wi-Fi on/off    1-3  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
           "Mouse: click selects, right-click opens the menu. Header and footer are clickable.\n"
@@ -526,7 +745,7 @@ static void handle_key(const ncinput *ni) {
   case NCKEY_HOME: case 'g': ui_move(-100000); return;
   case NCKEY_END: case 'G': ui_move(100000); return;
   case NCKEY_TAB: set_view(ui_view() + (ncinput_shift_p(ni) ? -1 : 1)); return;
-  case '1': case '2': set_view(k - '1'); return;
+  case '1': case '2': case '3': set_view(k - '1'); return;
   case 'o': settings_menu(0); return;
   case 'w': wifi_set_enabled(!wifi_enabled()); return;
   case 's': wifi_scan(); return;
@@ -542,6 +761,18 @@ static void handle_key(const ncinput *ni) {
     return;
   if (k == NCKEY_ENTER || k == '\n' || k == '\r' || k == ' ') {
     item_menu(key);
+    return;
+  }
+  if (ui_view() == V_CONNECTIONS) {
+    NMRemoteConnection *rc = conn_find(key);
+    if (!rc)
+      return;
+    switch (k) {
+    case 'c': conn_activate(rc); break;
+    case 'd': conn_deactivate(rc); break;
+    case 'e': edit_conn(rc); break;
+    case 'X': delete_conn(rc); break;
+    }
     return;
   }
   if (ui_view() == V_DEVICES) {
@@ -638,12 +869,71 @@ static gboolean on_signal(gpointer ud) {
   return G_SOURCE_CONTINUE;
 }
 
+/* ---------- sharing on request (tray menu, --share) ---------- */
+
+/* ssid "" = the hotspot */
+static void share_ssid(const char *ssid) {
+  if (!*ssid) {
+    hotspot_share();
+    return;
+  }
+  g_autoptr(NetAp) a = wifi_find(ssid);
+  if (a)
+    share_ap(a);
+  else
+    app_log(LOG_WARN, "%s is out of range", ssid);
+}
+
+static char *pending_share; /* from the command line, run once NetworkManager is there */
+
+static gboolean run_pending(gpointer ud) {
+  (void)ud;
+  static int tries;
+  if (!net_running() && ++tries < 25)
+    return G_SOURCE_CONTINUE;
+  share_ssid(pending_share);
+  g_clear_pointer(&pending_share, g_free);
+  return G_SOURCE_REMOVE;
+}
+
+#define UI_PATH  "/io/github/network_manager/UI"
+#define UI_IFACE "io.github.network_manager.UI"
+
+static void ui_method(GDBusConnection *c, const char *sender, const char *path, const char *iface,
+                      const char *method, GVariant *params, GDBusMethodInvocation *inv, gpointer ud) {
+  (void)c; (void)sender; (void)path; (void)iface; (void)ud;
+  g_dbus_method_invocation_return_value(inv, NULL);
+  if (g_str_equal(method, "Share")) {
+    const char *ssid;
+    g_variant_get(params, "(&s)", &ssid);
+    share_ssid(ssid);
+  }
+}
+
+/* lets the tray show QR codes in this window */
+static void ui_bus(GDBusConnection *c, const char *name, gpointer ud) {
+  (void)name; (void)ud;
+  static const char xml[] = "<node><interface name='" UI_IFACE "'>"
+                            "<method name='Share'><arg type='s' direction='in'/></method>"
+                            "</interface></node>";
+  static const GDBusInterfaceVTable vt = {.method_call = ui_method};
+  g_autoptr(GDBusNodeInfo) info = g_dbus_node_info_new_for_xml(xml, NULL);
+  g_dbus_connection_register_object(c, UI_PATH, info->interfaces[0], &vt, NULL, NULL, NULL);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && g_str_equal(argv[1], "--tray"))
     return tray_main();
-  if (argc > 1) {
-    printf("Usage: %s [--tray]\n\nInteractive network manager for NetworkManager. Press ? inside for help.\n"
-           "  --tray  run in the background with a top-bar indicator\n"
+  if (argc == 3 && g_str_equal(argv[1], "--share"))
+    pending_share = g_strdup(argv[2]);
+  else if (argc == 2 && g_str_equal(argv[1], "--share-hotspot"))
+    pending_share = g_strdup("");
+  else if (argc > 1) {
+    printf("Usage: %s [--tray | --share SSID | --share-hotspot]\n\n"
+           "Interactive network manager for NetworkManager. Press ? inside for help.\n"
+           "  --tray           run in the background with a top-bar indicator\n"
+           "  --share SSID     open with the QR code of a saved or open Wi-Fi network\n"
+           "  --share-hotspot  open with the QR code of the hotspot\n"
            "Config: ~/.config/network-manager/config.ini\n", argv[0]);
     return g_str_equal(argv[1], "-h") || g_str_equal(argv[1], "--help") ? 0 : 2;
   }
@@ -663,7 +953,9 @@ int main(int argc, char **argv) {
   agent_init();
   /* tells a running tray that the terminal UI is open */
   guint ui_name = g_bus_own_name(G_BUS_TYPE_SESSION, APP_UI_NAME, G_BUS_NAME_OWNER_FLAGS_NONE,
-                                 NULL, NULL, NULL, NULL, NULL);
+                                 ui_bus, NULL, NULL, NULL, NULL);
+  if (pending_share)
+    g_timeout_add(200, run_pending, NULL);
 
   app_main_loop();
   g_unix_fd_add(ui_input_fd(), G_IO_IN, on_input, NULL);

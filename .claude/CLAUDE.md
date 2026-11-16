@@ -34,21 +34,22 @@ Done:
 - `nm.c` libnm model (`net_` prefix — libnm owns `nm_`; NMClient async, device signals → log, connect/disconnect)
 - `wifi.c` networks = APs grouped by SSID (strongest BSS, saved conn via `nm_access_point_filter_connections`), security, scan, radio (`nm_client_dbus_set_property` WirelessEnabled), connect (saved → activate; new → add_and_activate with partial `wireless-security` key-mgmt [+psk]), forget, hidden (wireless.hidden + given security), hotspot (connection id `Hotspot` like GNOME/nmcli: mode ap, band bg, WPA2-CCMP, ipv4 shared; reused via update2, psk read back via get_secrets)
 - `agent.c` NMSecretAgentOld subclass (TUI only): psk (wpa-psk/sae) + 802.1X password via `ui_secret`; prompt tag `secret:<path>:<setting>` for cancel. Header `<nm-secret-agent-old.h>` is not in `NetworkManager.h`
-- `ui.c` views Devices · Wi-Fi (per-view selection by key: iface / SSID), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
-- `main.c` log, keys, item menu, Wi-Fi password prompt before new secured connects, settings, loop · `config.c` `[settings]` bools
-- `tray.c` `--tray`: icon `network-manager[-offline]-symbolic`, menu = Wi-Fi switch + networks (unsaved secured → NM asks an agent, i.e. GNOME Shell's dialog) + wired switches · `gnome-shell-extension/` left click open/raise/close, right click menu
+- `conn.c` saved connections: list (active first), type labels, activate/deactivate/delete; editing on a `nm_simple_connection_new_clone` copy (method, addresses, gateway, DNS, search, ignore-auto-dns per family) → `conn_save`: verify + update2 TO_DISK (stored secrets survive an update without them — tested) + optional `nm_device_reapply_async(dev, NULL…)` for live apply
+- `ui.c` views Devices · Wi-Fi · Connections (per-view selection by key: iface / SSID / UUID), details, header tabs, per-view footer, modals (+ `ui_secret` dots, `ui_close_tag`), mouse
+- `main.c` log, keys, item menu, IP/DNS editor (one menu, both families, Save / Save and apply / Discard), `--share SSID` / `--share-hotspot`, D-Bus `io.github.network_manager.UI` `Share(s)` at `/io/github/network_manager/UI` ("" = hotspot), Wi-Fi password prompt before new secured connects, settings, loop · `config.c` `[settings]` bools
+- `tray.c` `--tray`: icon `network-manager[-offline]-symbolic`, menu = Wi-Fi switch, hotspot switch (`wifi_hotspot_resume`: saved one or hostname + random password) + share, networks (unsaved secured → NM asks an agent, i.e. GNOME Shell's dialog) + share current, wired switches; share = UI.Share + `RaiseUi` signal if the TUI is open, else spawn it with `--share…` · `gnome-shell-extension/` left click open/raise/close, right click menu, raises the window on `RaiseUi`
 - `qr.c` `WIFI:T:…;S:…;P:…;H:true;;` text (escapes `\ ; , : "`) + libqrencode → `ui_info_qr` draws it with ▀ half blocks, real black/white; share = saved password via `wifi_saved_password` (get_secrets), open networks directly, hotspot via its menu
 - `data/` icons + `.desktop.in`; CMake installs binary, icons, extension, .desktop
 
 Planned:
-- `conn.c` connection editor/import/export · `wg.c` WireGuard · `vpn.c` plugin VPNs · enterprise Wi-Fi
+- connection editor: routes, MTU, metered, autoconnect/priority, zone, clone, import/export · `wg.c` WireGuard · `vpn.c` plugin VPNs · enterprise Wi-Fi
 - `diag.c` ping/mtr/dns/port/public IP · `traffic.c` `/sys/class/net/*/statistics` sampling · `lan.c` LAN scan
 - `smart.c` rules (shared by TUI + tray; pause in tray while TUI owns `…UI` name, like audio-manager)
 
 ## Notes
 - Config: `~/.config/network-manager/config.ini` · log: `~/.local/state/network-manager/events.log`
 - Name clashes with Ubuntu's `network-manager` package (daemon binary is `NetworkManager`) — fine for the binary, never package under that name.
-- Don't break the live wired link (enp7s0) or WireGuard `SOLLOG` while testing — use test connections.
+- Don't break the live wired link (enp7s0) or WireGuard `SOLLOG` while testing — use test connections (`nmcli con add type dummy ifname nmtest0 …` works well for the editor; delete afterwards).
 - Wi-Fi `wlp6s0` (Intel AC 3168, iwlwifi): switching the radio on once crashed the driver (registers `ffffffff`, INIT ucode -5) → stuck "unavailable" until reboot; module reload didn't help. Ask before toggling the radio. Hotspot (AP mode) works; delete test `Hotspot` connections afterwards.
 - Running a second `--tray` opens the TUI in gnome-terminal (by design) — mind that when testing the tray.
 - Test the tray headless with `gdbus call --session --dest io.github.network_manager.Tray --object-path /io/github/network_manager/Tray --method io.github.network_manager.Tray.GetMenu`.

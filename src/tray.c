@@ -24,6 +24,7 @@ static const char iface_xml[] =
   "<method name='CloseUi'/>"
   "<method name='GetMenu'><arg type='a(usu)' direction='out'/></method>"
   "<method name='ActivateMenu'><arg type='u' direction='in'/></method>"
+  "<signal name='RaiseUi'/>"
   "</interface></node>";
 
 typedef void (*MenuCb)(gpointer ud);
@@ -62,19 +63,37 @@ static char *self_exe(void) {
   return exe ? exe : g_strdup("network-manager");
 }
 
+/* arg1/arg2: extra arguments for the terminal UI, or NULL */
+static void spawn_ui(const char *arg1, const char *arg2) {
+  g_autofree char *exe = self_exe();
+  g_autofree char *gt = g_find_program_in_path("gnome-terminal");
+  const char *gt_argv[] = {"gnome-terminal", "--geometry=125x35", "--", exe, arg1, arg2, NULL};
+  const char *x_argv[] = {"x-terminal-emulator", "-e", exe, arg1, arg2, NULL};
+  g_autoptr(GError) err = NULL;
+  if (!g_spawn_async(NULL, (char **)(gt ? gt_argv : x_argv), NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &err))
+    app_log(LOG_ERR, "Opening terminal failed: %s", err->message);
+}
+
 static void open_ui(gpointer ud) {
   (void)ud;
   if (ui_open) {
     app_log(LOG_INFO, "Terminal UI is already open");
     return;
   }
-  g_autofree char *exe = self_exe();
-  g_autofree char *gt = g_find_program_in_path("gnome-terminal");
-  const char *gt_argv[] = {"gnome-terminal", "--geometry=125x35", "--", exe, NULL};
-  const char *x_argv[] = {"x-terminal-emulator", "-e", exe, NULL};
-  g_autoptr(GError) err = NULL;
-  if (!g_spawn_async(NULL, (char **)(gt ? gt_argv : x_argv), NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &err))
-    app_log(LOG_ERR, "Opening terminal failed: %s", err->message);
+  spawn_ui(NULL, NULL);
+}
+
+/* QR codes need a terminal: ask the open UI to show it (and the extension to
+ * raise its window), or start one that shows it right away */
+static void share_cb(gpointer ud) {
+  const char *ssid = ud; /* "" = hotspot */
+  if (!ui_open) {
+    spawn_ui(*ssid ? "--share" : "--share-hotspot", *ssid ? ssid : NULL);
+    return;
+  }
+  g_dbus_connection_call(bus, APP_UI_NAME, "/io/github/network_manager/UI", "io.github.network_manager.UI", "Share",
+                         g_variant_new("(s)", ssid), NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL, NULL);
+  g_dbus_connection_emit_signal(bus, NULL, TRAY_PATH, TRAY_IFACE, "RaiseUi", NULL, NULL);
 }
 
 /* the terminal UI exits on SIGTERM and its terminal window closes with it */
@@ -157,6 +176,14 @@ static void device_cb(gpointer ud) {
     net_connect(d);
 }
 
+static void hotspot_cb(gpointer ud) {
+  (void)ud;
+  if (wifi_hotspot_active())
+    wifi_hotspot_stop();
+  else
+    wifi_hotspot_resume();
+}
+
 static void quit_cb(gpointer ud) {
   (void)ud;
   app_log(LOG_INFO, "Quit from indicator");
@@ -171,6 +198,17 @@ static void wifi_section(void) {
     menu_add(NULL, M_SEPARATOR, NULL, NULL, NULL);
     return;
   }
+  /* hotspot: switch, plus its QR code while it runs */
+  gboolean hs = wifi_hotspot_active() != NULL;
+  g_autofree char *hs_ssid = hs ? wifi_hotspot_ssid() : NULL;
+  g_autofree char *hs_label = hs_ssid ? g_strdup_printf("Hotspot  %s", hs_ssid) : g_strdup("Hotspot");
+  menu_add(hs_label, M_CHECK | (hs ? M_CHECKED : 0) | (hs || wifi_can_hotspot() ? 0 : M_DISABLED), hotspot_cb, NULL,
+           NULL);
+  if (hs) {
+    menu_add("Share hotspot (QR code)", 0, share_cb, g_strdup(""), g_free);
+    menu_add(NULL, M_SEPARATOR, NULL, NULL, NULL);
+    return; /* no client networks while the device is an access point */
+  }
   g_autoptr(GPtrArray) aps = wifi_list();
   for (guint i = 0; i < aps->len && i < MAX_MENU_NETWORKS; i++) {
     NetAp *a = aps->pdata[i];
@@ -183,6 +221,12 @@ static void wifi_section(void) {
   }
   if (!aps->len)
     menu_add("No networks found", M_DISABLED, NULL, NULL, NULL);
+  /* the network we are on, if its password is known */
+  NetAp *cur = aps->len ? aps->pdata[0] : NULL; /* connected first */
+  if (cur && cur->active && (cur->saved || wifi_sec(cur->ap) == SEC_OPEN)) {
+    g_autofree char *label = g_strdup_printf("Share %s (QR code)", cur->ssid);
+    menu_add(label, 0, share_cb, g_strdup(cur->ssid), g_free);
+  }
   menu_add(NULL, M_SEPARATOR, NULL, NULL, NULL);
 }
 

@@ -49,4 +49,6 @@ NMActiveConnection *wifi_hotspot_active(void); /* NULL if off */
 char *wifi_hotspot_ssid(void);              /* running or saved hotspot's SSID, or NULL */
 void wifi_hotspot_start(const char *ssid, const char *password);
 void wifi_hotspot_stop(void);
+void wifi_hotspot_resume(void); /* saved hotspot as is, else hostname + random password */
+char *wifi_random_password(void);
 void wifi_hotspot_password(WifiSecretCb cb, gpointer ud); /* running or saved hotspot */

@@ -1,10 +1,12 @@
 #include "ui.h"
 #include "app.h"
 #include "config.h"
+#include "conn.h"
 #include "nm.h"
 #include "qr.h"
 #include "wifi.h"
 #include <stdarg.h>
+#include <sys/socket.h>
 #include <string.h>
 
 /* Catppuccin Mocha */
@@ -25,7 +27,7 @@
 static struct notcurses *nc;
 static struct ncplane *P;
 
-static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi"};
+static const char *view_names[V_COUNT] = {"Devices", "Wi-Fi", "Connections"};
 static int view;
 /* per view: selected item's key (interface / SSID), follows it across list changes */
 static char *sel_key[V_COUNT];
@@ -230,9 +232,19 @@ static gint dev_cmp(gconstpointer a, gconstpointer b) {
   return g_strcmp0(nm_device_get_iface(x), nm_device_get_iface(y));
 }
 
-/* items of the current view: NMDevice* (borrowed) or NetAp* (owned) */
+/* items of the current view: NMDevice* / NMRemoteConnection* (borrowed) or NetAp* (owned) */
 static GPtrArray *visible(void) {
   g_autofree char *needle = search ? g_utf8_casefold(search, -1) : NULL;
+  if (view == V_CONNECTIONS) {
+    GPtrArray *conns = conn_list(); /* already sorted */
+    for (guint i = conns->len; needle && i > 0; i--) {
+      NMConnection *c = conns->pdata[i - 1];
+      if (!match(nm_connection_get_id(c), needle) && !match(conn_type_label(c), needle) &&
+          !match(nm_connection_get_interface_name(c), needle))
+        g_ptr_array_remove_index(conns, i - 1);
+    }
+    return conns;
+  }
   if (view == V_WIFI) {
     GPtrArray *aps = wifi_list(); /* already sorted */
     for (guint i = aps->len; needle && i > 0; i--)
@@ -250,6 +262,8 @@ static GPtrArray *visible(void) {
 }
 
 static const char *item_key(gpointer item) {
+  if (view == V_CONNECTIONS)
+    return nm_connection_get_uuid(item);
   return view == V_WIFI ? ((NetAp *)item)->ssid : nm_device_get_iface(item);
 }
 
@@ -379,6 +393,39 @@ static gboolean wifi_usable(void) {
   return FALSE;
 }
 
+/* devices a connection is active on, "enp7s0, …" */
+static char *conn_devices(NMActiveConnection *ac) {
+  const GPtrArray *devs = ac ? nm_active_connection_get_devices(ac) : NULL;
+  GString *s = g_string_new(NULL);
+  for (guint i = 0; devs && i < devs->len; i++)
+    g_string_append_printf(s, "%s%s", i ? ", " : "", nm_device_get_iface(devs->pdata[i]));
+  return g_string_free(s, FALSE);
+}
+
+static void draw_conn_row(int y, int x, int w, NMConnection *c, gboolean sel) {
+  row_start(y, x, w, nm_connection_get_uuid(c), sel);
+  NMActiveConnection *ac = conn_active(c);
+  gboolean up = ac && nm_active_connection_get_state(ac) == NM_ACTIVE_CONNECTION_STATE_ACTIVATED;
+  if (ac)
+    put(y, x + 2, 1, up ? C_GREEN : C_YELLOW, "●");
+
+  int right = MIN(w / 2, STATE_W);
+  int nw = w - 4 - right - 1;
+  bold(up);
+  int n = put(y, x + 4, nw, C_TEXT, nm_connection_get_id(c));
+  bold(FALSE);
+  putf(y, x + 4 + n, nw - n, C_DIM, " · %s", conn_type_label(c));
+
+  int rx = x + w - right;
+  NMSettingConnection *sc = nm_connection_get_setting_connection(c);
+  if (ac) {
+    g_autofree char *devs = conn_devices(ac);
+    putf(y, rx, right - 1, up ? C_GREEN : C_YELLOW, "%s%s%s", up ? "active" : "activating", *devs ? " · " : "", devs);
+  } else {
+    put(y, rx, right - 1, C_DIM, sc && nm_setting_connection_get_autoconnect(sc) ? "auto-connect" : "manual");
+  }
+}
+
 static const char *empty_msg(void) {
   if (search)
     return "No matches — Esc: clear search";
@@ -388,6 +435,8 @@ static const char *empty_msg(void) {
     return "NetworkManager is not running";
   if (view == V_DEVICES)
     return "No devices";
+  if (view == V_CONNECTIONS)
+    return "No saved connections";
   if (!wifi_have_device())
     return "No Wi-Fi device";
   if (!wifi_enabled())
@@ -422,7 +471,7 @@ static void draw_list(int y, int x, int h, int w) {
   int inner = h - 3;
   bg(C_BG);
   gboolean wifi = view == V_WIFI;
-  put(y + 1, x + 2, w - 4, C_DIM, wifi ? "   Network" : "   Interface");
+  put(y + 1, x + 2, w - 4, C_DIM, wifi ? "   Network" : view == V_CONNECTIONS ? "   Name" : "   Interface");
   put(y + 1, x + w - 1 - MIN((w - 2) / 2, wifi ? SIGNAL_W : STATE_W), STATE_W, C_DIM, wifi ? "Signal" : "State");
 
   if (!n) {
@@ -440,6 +489,8 @@ static void draw_list(int y, int x, int h, int w) {
   for (int i = 0; i < inner && *sc + i < n; i++) {
     if (wifi)
       draw_ap_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
+    else if (view == V_CONNECTIONS)
+      draw_conn_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
     else
       draw_dev_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
   }
@@ -581,20 +632,68 @@ static void ap_details(Cursor *c, NetAp *a) {
   kv(c, "Device", C_SUB, nm_device_get_iface(NM_DEVICE(a->dev)));
 }
 
+static void ip_setting_rows(Cursor *c, NMSettingIPConfig *s, const char *title) {
+  section(c, title);
+  if (!s) {
+    kv(c, "Method", C_DIM, "not set");
+    return;
+  }
+  const char *m = nm_setting_ip_config_get_method(s);
+  kv(c, "Method", C_TEXT, m ? m : "auto");
+  g_autofree char *addrs = conn_addresses_str(s), *dns = conn_dns_str(s), *search_dom = conn_search_str(s);
+  kv(c, "Addresses", C_TEXT, addrs);
+  kv(c, "Gateway", C_TEXT, nm_setting_ip_config_get_gateway(s));
+  kv(c, "DNS", C_TEXT, dns);
+  kv(c, "Search", C_SUB, search_dom);
+  if (nm_setting_ip_config_get_ignore_auto_dns(s))
+    kv(c, "Auto DNS", C_YELLOW, "ignored (only the servers above)");
+}
+
+static void conn_details(Cursor *c, NMRemoteConnection *rc) {
+  NMConnection *con = NM_CONNECTION(rc);
+  NMSettingConnection *sc = nm_connection_get_setting_connection(con);
+  NMActiveConnection *ac = conn_active(con);
+  bold(TRUE);
+  put(c->y++, c->x, c->w, C_TEXT, nm_connection_get_id(con));
+  bold(FALSE);
+  kv(c, "Type", C_TEXT, conn_type_label(con));
+  g_autofree char *devs = conn_devices(ac);
+  g_autofree char *state = ac ? g_strdup_printf("%s%s%s",
+                                                nm_active_connection_get_state(ac) == NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+                                                    ? "active" : "activating",
+                                                *devs ? " on " : "", devs)
+                              : g_strdup("inactive");
+  kv(c, "State", ac ? C_GREEN : C_DIM, state);
+  kv(c, "Interface", C_SUB, nm_connection_get_interface_name(con));
+  if (sc) {
+    g_autofree char *auto_s = g_strdup_printf("%s · priority %d", nm_setting_connection_get_autoconnect(sc) ? "yes" : "no",
+                                              nm_setting_connection_get_autoconnect_priority(sc));
+    kv(c, "Autoconnect", C_TEXT, auto_s);
+  }
+  kv(c, "UUID", C_DIM, nm_connection_get_uuid(con));
+  kv(c, "File", C_DIM, nm_remote_connection_get_filename(rc));
+  ip_setting_rows(c, nm_connection_get_setting_ip4_config(con), "IPv4");
+  ip_setting_rows(c, nm_connection_get_setting_ip6_config(con), "IPv6");
+}
+
 static void draw_details(int y, int x, int h, int w) {
   bg(C_BG);
   box(y, x, h, w, C_BORDER, C_BG, " Details ", C_BLUE);
   const char *key = ui_selected_key();
   NMDevice *d = view == V_DEVICES ? net_device(key) : NULL;
   g_autoptr(NetAp) a = view == V_WIFI ? wifi_find(key) : NULL;
+  NMRemoteConnection *rc = view == V_CONNECTIONS ? conn_find(key) : NULL;
   Cursor c = {.y = y + 1, .x = x + 2, .w = w - 4, .bottom = y + h - 1};
   bg(C_BG);
   if (d)
     dev_details(&c, d);
   else if (a)
     ap_details(&c, a);
+  else if (rc)
+    conn_details(&c, rc);
   else
-    put(y + 2, x + 3, w - 6, C_DIM, view == V_WIFI ? "Select a network" : "Select a device");
+    put(y + 2, x + 3, w - 6, C_DIM, view == V_WIFI ? "Select a network" : view == V_CONNECTIONS ? "Select a connection"
+                                                                                           : "Select a device");
 }
 
 /* ---------- header, log, footer ---------- */
@@ -683,6 +782,14 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"S", "share (QR)", 'S'},     {NULL, NULL, 0}},
     {{"h", "hidden", 'h'},         {"H", "hotspot", 'H'}},
     {{"w", "Wi-Fi on/off", 'w'},   {"⇥", "view", NCKEY_TAB}},
+    {{"/", "search", '/'},         {"o", "settings", 'o'}},
+    {{"?", "help", '?'},           {"q", "quit", 'q'}},
+  },
+  [V_CONNECTIONS] = {
+    {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
+    {{"c", "activate", 'c'},       {"d", "deactivate", 'd'}},
+    {{"e", "edit IP/DNS", 'e'},    {"X", "delete", 'X'}},
+    {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },

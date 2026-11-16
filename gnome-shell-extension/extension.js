@@ -3,6 +3,7 @@
 // only draws the icon and handles input:
 //   left click   → open the terminal UI, bring it to the front, or close it
 //   right click  → menu
+// It also raises the terminal UI when the tray asks (RaiseUi signal).
 import GObject from 'gi://GObject';
 import Gio from 'gi://Gio';
 import St from 'gi://St';
@@ -25,6 +26,7 @@ const TrayIface = `
     <method name="CloseUi"/>
     <method name="GetMenu"><arg type="a(usu)" direction="out"/></method>
     <method name="ActivateMenu"><arg type="u" direction="in"/></method>
+    <signal name="RaiseUi"/>
   </interface>
 </node>`;
 const TrayProxy = Gio.DBusProxy.makeProxyWrapper(TrayIface);
@@ -42,6 +44,12 @@ class Indicator extends PanelMenu.Button {
         this._icon = new St.Icon({style_class: 'system-status-icon'});
         this.add_child(this._icon);
         this._propsId = proxy.connect('g-properties-changed', () => this._sync());
+        // the tray asks for this after making the open terminal UI show something (QR code)
+        this._raiseId = proxy.connectSignal('RaiseUi', () => {
+            const win = this._findWindow();
+            if (win)
+                Main.activateWindow(win);
+        });
         this._sync();
     }
 
@@ -117,6 +125,7 @@ class Indicator extends PanelMenu.Button {
 
     destroy() {
         this._proxy.disconnect(this._propsId);
+        this._proxy.disconnectSignal(this._raiseId);
         super.destroy();
     }
 });

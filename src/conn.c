@@ -1,0 +1,272 @@
+#include "conn.h"
+#include "app.h"
+#include "nm.h"
+#include <string.h>
+#include <sys/socket.h>
+
+/* ---------- list ---------- */
+
+NMActiveConnection *conn_active(NMConnection *c) {
+  NMClient *cl = net_client();
+  const GPtrArray *acs = cl ? nm_client_get_active_connections(cl) : NULL;
+  for (guint i = 0; acs && i < acs->len; i++)
+    if (g_strcmp0(nm_active_connection_get_uuid(acs->pdata[i]), nm_connection_get_uuid(c)) == 0)
+      return acs->pdata[i];
+  return NULL;
+}
+
+const char *conn_type_label(NMConnection *c) {
+  static const struct { const char *type, *label; } types[] = {
+    {NM_SETTING_WIRED_SETTING_NAME, "Ethernet"},   {NM_SETTING_WIRELESS_SETTING_NAME, "Wi-Fi"},
+    {NM_SETTING_WIREGUARD_SETTING_NAME, "WireGuard"}, {NM_SETTING_BRIDGE_SETTING_NAME, "Bridge"},
+    {NM_SETTING_BOND_SETTING_NAME, "Bond"},        {NM_SETTING_VLAN_SETTING_NAME, "VLAN"},
+    {NM_SETTING_LOOPBACK_SETTING_NAME, "Loopback"}, {NM_SETTING_TUN_SETTING_NAME, "Tun"},
+    {NM_SETTING_DUMMY_SETTING_NAME, "Dummy"},      {NM_SETTING_GSM_SETTING_NAME, "Mobile"},
+    {NM_SETTING_BLUETOOTH_SETTING_NAME, "Bluetooth"},
+  };
+  const char *t = nm_connection_get_connection_type(c);
+  if (g_strcmp0(t, NM_SETTING_VPN_SETTING_NAME) == 0) {
+    static char buf[64]; /* "org.freedesktop.NetworkManager.openvpn" → "VPN (openvpn)" */
+    NMSettingVpn *v = nm_connection_get_setting_vpn(c);
+    const char *svc = v ? nm_setting_vpn_get_service_type(v) : NULL;
+    const char *dot = svc ? strrchr(svc, '.') : NULL;
+    g_snprintf(buf, sizeof buf, "VPN (%s)", dot ? dot + 1 : svc ? svc : "?");
+    return buf;
+  }
+  for (guint i = 0; i < G_N_ELEMENTS(types); i++)
+    if (g_strcmp0(t, types[i].type) == 0)
+      return types[i].label;
+  return t ? t : "?";
+}
+
+static gint conn_cmp(gconstpointer pa, gconstpointer pb) {
+  NMConnection *a = *(NMConnection **)pa, *b = *(NMConnection **)pb;
+  gboolean aa = conn_active(a) != NULL, ab = conn_active(b) != NULL;
+  if (aa != ab)
+    return aa ? -1 : 1;
+  int t = g_strcmp0(conn_type_label(a), conn_type_label(b)); /* label is a static buffer for VPNs */
+  return t ? t : g_utf8_collate(nm_connection_get_id(a), nm_connection_get_id(b));
+}
+
+GPtrArray *conn_list(void) {
+  GPtrArray *out = g_ptr_array_new();
+  NMClient *c = net_client();
+  const GPtrArray *all = c ? nm_client_get_connections(c) : NULL;
+  for (guint i = 0; all && i < all->len; i++)
+    g_ptr_array_add(out, all->pdata[i]);
+  g_ptr_array_sort(out, conn_cmp);
+  return out;
+}
+
+NMRemoteConnection *conn_find(const char *uuid) {
+  NMClient *c = net_client();
+  return c && uuid ? nm_client_get_connection_by_uuid(c, uuid) : NULL;
+}
+
+/* ---------- actions ---------- */
+
+static void activated_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  g_autofree char *id = ud;
+  g_autoptr(GError) err = NULL;
+  g_autoptr(NMActiveConnection) ac = nm_client_activate_connection_finish(NM_CLIENT(src), res, &err);
+  if (!ac)
+    app_log(LOG_ERR, "%s: activation failed: %s", id, err->message);
+}
+
+void conn_activate(NMRemoteConnection *rc) {
+  const char *id = nm_connection_get_id(NM_CONNECTION(rc));
+  app_log(LOG_INFO, "Activating %s…", id);
+  nm_client_activate_connection_async(net_client(), NM_CONNECTION(rc), NULL, NULL, NULL, activated_cb, g_strdup(id));
+}
+
+static void deactivated_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  g_autofree char *id = ud;
+  g_autoptr(GError) err = NULL;
+  if (!nm_client_deactivate_connection_finish(NM_CLIENT(src), res, &err))
+    app_log(LOG_ERR, "%s: deactivation failed: %s", id, err->message);
+}
+
+void conn_deactivate(NMRemoteConnection *rc) {
+  NMActiveConnection *ac = conn_active(NM_CONNECTION(rc));
+  if (!ac)
+    return;
+  const char *id = nm_connection_get_id(NM_CONNECTION(rc));
+  app_log(LOG_INFO, "Deactivating %s…", id);
+  nm_client_deactivate_connection_async(net_client(), ac, NULL, deactivated_cb, g_strdup(id));
+}
+
+static void deleted_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  g_autofree char *id = ud;
+  g_autoptr(GError) err = NULL;
+  if (nm_remote_connection_delete_finish(NM_REMOTE_CONNECTION(src), res, &err))
+    app_log(LOG_OK, "Deleted %s", id);
+  else
+    app_log(LOG_ERR, "Deleting %s failed: %s", id, err->message);
+}
+
+void conn_delete(NMRemoteConnection *rc) {
+  nm_remote_connection_delete_async(rc, NULL, deleted_cb, g_strdup(nm_connection_get_id(NM_CONNECTION(rc))));
+}
+
+/* ---------- editing ---------- */
+
+NMSettingIPConfig *conn_ip(NMConnection *c, int family) {
+  NMSettingIPConfig *s = family == AF_INET ? nm_connection_get_setting_ip4_config(c)
+                                           : nm_connection_get_setting_ip6_config(c);
+  if (!s) {
+    s = NM_SETTING_IP_CONFIG(family == AF_INET ? nm_setting_ip4_config_new() : nm_setting_ip6_config_new());
+    nm_connection_add_setting(c, NM_SETTING(s));
+  }
+  return s;
+}
+
+const char *const *conn_methods(int family) {
+  static const char *const v4[] = {"auto", "manual", "link-local", "shared", "disabled", NULL};
+  static const char *const v6[] = {"auto", "dhcp", "manual", "link-local", "ignore", "disabled", NULL};
+  return family == AF_INET ? v4 : v6;
+}
+
+char *conn_addresses_str(NMSettingIPConfig *s) {
+  GString *out = g_string_new(NULL);
+  for (guint i = 0; i < nm_setting_ip_config_get_num_addresses(s); i++) {
+    NMIPAddress *a = nm_setting_ip_config_get_address(s, i);
+    g_string_append_printf(out, "%s%s/%u", i ? ", " : "", nm_ip_address_get_address(a), nm_ip_address_get_prefix(a));
+  }
+  return g_string_free(out, FALSE);
+}
+
+char *conn_dns_str(NMSettingIPConfig *s) {
+  GString *out = g_string_new(NULL);
+  for (guint i = 0; i < nm_setting_ip_config_get_num_dns(s); i++)
+    g_string_append_printf(out, "%s%s", i ? ", " : "", nm_setting_ip_config_get_dns(s, i));
+  return g_string_free(out, FALSE);
+}
+
+char *conn_search_str(NMSettingIPConfig *s) {
+  GString *out = g_string_new(NULL);
+  for (guint i = 0; i < nm_setting_ip_config_get_num_dns_searches(s); i++)
+    g_string_append_printf(out, "%s%s", i ? ", " : "", nm_setting_ip_config_get_dns_search(s, i));
+  return g_string_free(out, FALSE);
+}
+
+static char **split(const char *list) {
+  g_auto(GStrv) parts = g_regex_split_simple("[,\\s]+", list ? list : "", 0, 0);
+  GPtrArray *out = g_ptr_array_new();
+  for (char **p = parts; *p; p++)
+    if (**p)
+      g_ptr_array_add(out, g_strdup(*p));
+  g_ptr_array_add(out, NULL);
+  return (char **)g_ptr_array_free(out, FALSE);
+}
+
+static gboolean bad(GError **err, const char *what, const char *value) {
+  g_set_error(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid %s: %s", what, value);
+  return FALSE;
+}
+
+void conn_set_method(NMConnection *c, int family, const char *method) {
+  g_object_set(conn_ip(c, family), NM_SETTING_IP_CONFIG_METHOD, method, NULL);
+}
+
+/* "192.168.1.5/24"; without a prefix /24 (IPv4) or /64 (IPv6) */
+gboolean conn_set_addresses(NMConnection *c, int family, const char *list, GError **err) {
+  g_auto(GStrv) items = split(list);
+  g_autoptr(GPtrArray) addrs = g_ptr_array_new_with_free_func((GDestroyNotify)nm_ip_address_unref);
+  for (char **p = items; *p; p++) {
+    g_auto(GStrv) ap = g_strsplit(*p, "/", 2);
+    guint64 prefix = family == AF_INET ? 24 : 64;
+    if (ap[1] && !g_ascii_string_to_unsigned(ap[1], 10, 0, family == AF_INET ? 32 : 128, &prefix, NULL))
+      return bad(err, "prefix", *p);
+    NMIPAddress *a = nm_ip_address_new(family, ap[0], (guint)prefix, NULL);
+    if (!a)
+      return bad(err, "address", *p);
+    g_ptr_array_add(addrs, a);
+  }
+  NMSettingIPConfig *s = conn_ip(c, family);
+  nm_setting_ip_config_clear_addresses(s);
+  for (guint i = 0; i < addrs->len; i++)
+    nm_setting_ip_config_add_address(s, addrs->pdata[i]);
+  return TRUE;
+}
+
+gboolean conn_set_gateway(NMConnection *c, int family, const char *gw, GError **err) {
+  g_autofree char *g = g_strstrip(g_strdup(gw ? gw : ""));
+  if (*g && !nm_utils_ipaddr_valid(family, g))
+    return bad(err, "gateway", g);
+  g_object_set(conn_ip(c, family), NM_SETTING_IP_CONFIG_GATEWAY, *g ? g : NULL, NULL);
+  return TRUE;
+}
+
+gboolean conn_set_dns(NMConnection *c, int family, const char *list, GError **err) {
+  g_auto(GStrv) items = split(list);
+  for (char **p = items; *p; p++)
+    if (!nm_utils_ipaddr_valid(family, *p))
+      return bad(err, "DNS server", *p);
+  NMSettingIPConfig *s = conn_ip(c, family);
+  nm_setting_ip_config_clear_dns(s);
+  for (char **p = items; *p; p++)
+    nm_setting_ip_config_add_dns(s, *p);
+  return TRUE;
+}
+
+gboolean conn_set_search(NMConnection *c, int family, const char *list, GError **err) {
+  g_auto(GStrv) items = split(list);
+  for (char **p = items; *p; p++)
+    if (!g_regex_match_simple("^~?[A-Za-z0-9._-]+$", *p, 0, 0))
+      return bad(err, "search domain", *p);
+  NMSettingIPConfig *s = conn_ip(c, family);
+  nm_setting_ip_config_clear_dns_searches(s);
+  for (char **p = items; *p; p++)
+    nm_setting_ip_config_add_dns_search(s, *p);
+  return TRUE;
+}
+
+void conn_set_ignore_auto_dns(NMConnection *c, int family, gboolean ignore) {
+  g_object_set(conn_ip(c, family), NM_SETTING_IP_CONFIG_IGNORE_AUTO_DNS, ignore, NULL);
+}
+
+static void reapplied_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  (void)ud;
+  g_autoptr(GError) err = NULL;
+  const char *iface = nm_device_get_iface(NM_DEVICE(src));
+  if (nm_device_reapply_finish(NM_DEVICE(src), res, &err))
+    app_log(LOG_OK, "%s: new settings applied", iface);
+  else
+    app_log(LOG_WARN, "%s: applying failed (%s) — reconnect to use the new settings", iface, err->message);
+}
+
+typedef struct {
+  char *uuid;
+  gboolean apply;
+} SaveReq;
+
+static void saved_cb(GObject *src, GAsyncResult *res, gpointer ud) {
+  SaveReq *r = ud;
+  g_autoptr(GError) err = NULL;
+  g_autoptr(GVariant) v = nm_remote_connection_update2_finish(NM_REMOTE_CONNECTION(src), res, &err);
+  NMConnection *c = NM_CONNECTION(src);
+  if (!v) {
+    app_log(LOG_ERR, "%s: saving failed: %s", nm_connection_get_id(c), err->message);
+  } else {
+    app_log(LOG_OK, "%s: saved", nm_connection_get_id(c));
+    NMActiveConnection *ac = r->apply ? conn_active(c) : NULL;
+    const GPtrArray *devs = ac ? nm_active_connection_get_devices(ac) : NULL;
+    /* NULL connection: reapply the saved profile */
+    for (guint i = 0; devs && i < devs->len; i++)
+      nm_device_reapply_async(devs->pdata[i], NULL, 0, 0, NULL, reapplied_cb, NULL);
+  }
+  g_free(r->uuid);
+  g_free(r);
+}
+
+gboolean conn_save(NMRemoteConnection *rc, NMConnection *edited, gboolean apply, GError **err) {
+  if (!nm_connection_verify(edited, err))
+    return FALSE;
+  SaveReq *r = g_new0(SaveReq, 1);
+  r->uuid = g_strdup(nm_connection_get_uuid(edited));
+  r->apply = apply;
+  /* edited has no secrets (they are not loaded); NetworkManager keeps the stored ones */
+  nm_remote_connection_update2(rc, nm_connection_to_dbus(edited, NM_CONNECTION_SERIALIZE_ALL),
+                               NM_SETTINGS_UPDATE2_FLAG_TO_DISK, NULL, NULL, saved_cb, r);
+  return TRUE;
+}
