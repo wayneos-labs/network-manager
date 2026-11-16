@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Network Manager
+Comment=Wi-Fi, wired and VPN connections from the top bar and the terminal
+Exec=@BINDIR@/network-manager --tray
+Icon=network-manager
+Terminal=false
+Categories=Network;Settings;HardwareSettings;
+Keywords=network;wifi;wireless;ethernet;vpn;internet;
+StartupNotify=false

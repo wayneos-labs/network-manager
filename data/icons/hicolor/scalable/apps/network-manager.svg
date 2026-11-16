@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- network-manager app icon: up/down arrows on a blue tile -->
+<svg height="128px" viewBox="0 0 128 128" width="128px" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+        <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#62a0ea"/>
+            <stop offset="1" stop-color="#1c71d8"/>
+        </linearGradient>
+    </defs>
+    <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#tile)"/>
+    <g fill="#ffffff">
+        <path d="M44 24 L66 48 H52 V104 H36 V48 H22 Z"/>
+        <path d="M84 104 L62 80 H76 V24 H92 V80 H106 Z" fill-opacity="0.8"/>
+    </g>
+</svg>

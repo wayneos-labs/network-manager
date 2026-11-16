@@ -1,0 +1,35 @@
+#pragma once
+#include <NetworkManager.h>
+
+typedef enum { SEC_OPEN, SEC_OWE, SEC_WEP, SEC_PSK, SEC_SAE, SEC_EAP } NetSec;
+
+/* one network = one SSID, however many access points (BSSIDs) send it */
+typedef struct {
+  char *ssid;
+  NMAccessPoint *ap;         /* strongest access point */
+  NMDeviceWifi *dev;         /* device that sees it */
+  gboolean active;           /* a device is connected to this SSID */
+  NMRemoteConnection *saved; /* saved connection usable with it, or NULL */
+  int nbss;                  /* access points seen with this SSID */
+} NetAp;
+
+void wifi_ap_free(NetAp *a);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(NetAp, wifi_ap_free)
+
+GPtrArray *wifi_list(void);         /* NetAp*, owned; connected first, then by signal */
+NetAp *wifi_find(const char *ssid); /* NULL if out of range */
+gboolean wifi_have_device(void);
+gboolean wifi_enabled(void);
+gint64 wifi_scan_age(void); /* seconds since the newest scan, -1 = never */
+
+NetSec wifi_sec(NMAccessPoint *ap);
+const char *wifi_sec_str(NMAccessPoint *ap);
+const char *wifi_bars(guint8 strength); /* ▂▄▆█ with unlit bars as spaces */
+
+void wifi_set_enabled(gboolean on);
+void wifi_scan(void);
+/* saved → activate it; else create one. password NULL: open network, or let a
+ * secret agent ask for it */
+void wifi_connect(const NetAp *a, const char *password);
+void wifi_disconnect(const NetAp *a);
+void wifi_forget(const char *ssid);

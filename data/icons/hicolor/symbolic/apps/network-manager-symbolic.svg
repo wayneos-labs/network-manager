@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Up/down arrows: the top-bar icon of network-manager -->
+<svg height="16px" viewBox="0 0 16 16" width="16px" xmlns="http://www.w3.org/2000/svg">
+    <g fill="#2e3436">
+        <path d="M4.5 1 L8.5 5.5 H5.75 V15 H3.25 V5.5 H0.5 Z"/>
+        <path d="M11.5 15 L7.5 10.5 H10.25 V1 H12.75 V10.5 H15.5 Z"/>
+    </g>
+</svg>

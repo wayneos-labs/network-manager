@@ -1,0 +1,6 @@
+{
+  "uuid": "network-manager@wayneos-labs.github.io",
+  "name": "Network Manager",
+  "description": "Top-bar icon for network-manager: left-click opens, raises or closes the terminal UI, right-click shows the menu (Wi-Fi networks, wired devices).",
+  "shell-version": ["45", "46", "47"]
+}
