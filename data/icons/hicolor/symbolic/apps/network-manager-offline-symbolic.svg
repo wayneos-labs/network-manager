@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Up/down arrows, faded: network-manager while not online -->
+<!-- Hub and hosts, faded: network-manager while not online -->
 <svg height="16px" viewBox="0 0 16 16" width="16px" xmlns="http://www.w3.org/2000/svg">
     <g fill="#2e3436" fill-opacity="0.35">
-        <path d="M4.5 1 L8.5 5.5 H5.75 V15 H3.25 V5.5 H0.5 Z"/>
-        <path d="M11.5 15 L7.5 10.5 H10.25 V1 H12.75 V10.5 H15.5 Z"/>
+        <rect x="5" y="1" width="6" height="4" rx="1"/>
+        <!-- links as one filled outline (GTK recolors fills only, not strokes) -->
+        <path d="M7 5 H9 V8 H12 A2 2 0 0 1 14 10 V11 H12 V10 A1 1 0 0 0 11 9 H9 V11 H7 V9 H5 A1 1 0 0 0 4 10 V11 H2 V10 A2 2 0 0 1 4 8 H7 Z"/>
+        <rect x="1" y="11" width="4" height="4" rx="1"/>
+        <rect x="6" y="11" width="4" height="4" rx="1"/>
+        <rect x="11" y="11" width="4" height="4" rx="1"/>
     </g>
 </svg>

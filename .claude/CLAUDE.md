@@ -75,3 +75,4 @@ Planned:
 - TUI can't run headless (`script`, no tmux): notcurses init blocks on terminal queries. Test the model with a scratch harness linking `nm.c`.
 - notcurses 3.0.7: lone Esc arrives as Alt+next key (see bluetooth-manager `main.c`).
 - New deps need approval. Keep NM logic separable from UI.
+- Look per app: Catppuccin Mocha text/semantic colors, base shades (`C_BG/SURF/HOVER/SEL/BORDER`) tinted per app — network teal, bluetooth deep blue, audio plum. App icons are flat glyphs without background in the app hue (network `#2190a4`, bluetooth `#3584e4`, audio `#9141ac`).

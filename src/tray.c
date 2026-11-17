@@ -131,7 +131,8 @@ static void set_icon(const char *name) {
  * dimmed while not online */
 static void update_icon(void) {
   gboolean online = net_running() && nm_client_get_state(net_client()) == NM_STATE_CONNECTED_GLOBAL;
-  set_icon(online ? "network-manager-symbolic" : "network-manager-offline-symbolic");
+  set_icon(!online ? "network-manager-offline-symbolic"
+           : ui_open ? "network-manager-open-symbolic" : "network-manager-symbolic");
 }
 
 static void menu_item_free(MenuItem *it) {
@@ -358,6 +359,7 @@ static void ui_appeared(GDBusConnection *c, const char *name, const char *owner,
     return;
   ui_open = TRUE;
   app_log(LOG_INFO, "Terminal UI opened");
+  update_icon();
 }
 
 static void ui_vanished(GDBusConnection *c, const char *name, gpointer ud) {
@@ -367,6 +369,7 @@ static void ui_vanished(GDBusConnection *c, const char *name, gpointer ud) {
   ui_open = FALSE;
   config_load(); /* pick up settings the terminal UI saved */
   app_log(LOG_INFO, "Terminal UI closed");
+  update_icon();
 }
 
 /* ---------- lifecycle ---------- */
