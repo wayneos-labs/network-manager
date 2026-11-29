@@ -52,7 +52,7 @@ Use a terminal of at least 72×20 with UTF-8 and true color for the intended loo
 
 See [Keyboard shortcuts](#keyboard-shortcuts) for the full list; `?` shows them inside the app.
 
-**Mouse**: click selects, right-click opens the item menu. Footer shortcuts, the view tabs and "Wi-Fi on/off" in the header are clickable; clickable elements highlight on hover. In menus, hovering selects and clicking chooses; clicking outside closes. Use Shift+drag to select text.
+**Mouse**: click selects, right-click opens the item menu. The wheel moves through the list, and scrolls the details and the event log when over them. Scrollbars on the right edge of list, details and log can be clicked and dragged. Footer shortcuts, the view tabs and "Wi-Fi on/off" in the header are clickable; clickable elements highlight on hover. In menus, hovering selects and clicking chooses; clicking outside closes. Use Shift+drag to select text.
 
 Changing connections needs no `sudo`: NetworkManager allows the logged-in desktop user (polkit).
 
