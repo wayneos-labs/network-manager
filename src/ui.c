@@ -63,7 +63,7 @@ typedef struct {
 static GPtrArray *modals;
 
 /* Mouse: clickable regions are registered while drawing each frame. */
-typedef enum { HIT_KEY, HIT_ROW, HIT_ITEM, HIT_MODAL } HitKind;
+typedef enum { HIT_KEY, HIT_ROW, HIT_ITEM, HIT_MODAL, HIT_SCROLL } HitKind;
 
 typedef struct {
   int y, x, h, w;
@@ -76,6 +76,20 @@ static GPtrArray *row_keys; /* item key per drawn row, for HIT_ROW */
 static int mouse_y = -1, mouse_x = -1;
 static gboolean mouse_inert; /* a modal covers the screen: no hover below it */
 static Hit last_hover;
+/* Scrollable panels: top = first visible content row, len = content rows,
+ * view = visible rows starting at screen row y; x/w = panel, bar_x = scrollbar. */
+typedef struct {
+  int top, len, view;
+  int y, x, w, bar_x;
+  gboolean follow; /* stick to the end (event log, diagnostics output) */
+} Scroll;
+enum { SC_LIST, SC_DETAILS, SC_LOG, N_SC };
+static Scroll scrolls[N_SC] = {[SC_LOG] = {.follow = TRUE}};
+static Scroll *sb_drag; /* scrollbar being dragged */
+/* details content is drawn with a row offset, clipped to the visible rows */
+static int clip_top = G_MININT, clip_bot = G_MAXINT, y_shift;
+static char *det_key; /* item and view the details scroll belongs to */
+static int det_view = -1;
 static gboolean have_hover;
 static gboolean button_down;
 static gint64 last_button; /* monotonic time of the last button event */
@@ -139,6 +153,9 @@ static int put(int y, int x, int maxw, uint32_t fg, const char *s) {
   int bytes = fit(s, maxw, &w);
   if (!bytes)
     return 0;
+  y -= y_shift;
+  if (y < clip_top || y >= clip_bot)
+    return w;
   ncplane_set_fg_rgb(P, fg);
   ncplane_putnstr_yx(P, y, x, bytes, s);
   return w;
@@ -399,6 +416,48 @@ static gboolean select_row(int row) {
   return FALSE;
 }
 
+/* ---------- scrolling ---------- */
+
+static void scroll_set(Scroll *s, int top) {
+  s->top = CLAMP(top, 0, MAX(0, s->len - s->view));
+  s->follow = s->top >= s->len - s->view;
+}
+
+/* thumb on the panel's right border; its size and position follow the view */
+static void scrollbar(int id) {
+  Scroll *s = &scrolls[id];
+  if (s->len <= s->view || s->view < 1)
+    return;
+  int th = MAX(1, s->view * s->view / s->len);
+  int ty = (s->view - th) * s->top / (s->len - s->view);
+  gboolean hov = sb_drag == s || (!sb_drag && hovered(s->y, s->bar_x, s->view, 1));
+  bg(C_BG);
+  for (int i = ty; i < ty + th; i++)
+    put(s->y + i, s->bar_x, 1, hov ? C_BLUE : C_SUB, "┃");
+  hit_add(s->y, s->bar_x, s->view, 1, HIT_SCROLL, id);
+}
+
+/* scrollbar click/drag: content position for a screen row */
+static int scroll_pos(Scroll *s, int row) {
+  int r = CLAMP(row - s->y, 0, s->view - 1);
+  return s->view > 1 ? r * MAX(0, s->len - s->view) / (s->view - 1) : 0;
+}
+
+static Scroll *scroll_at(int y, int x) {
+  for (int i = 0; i < N_SC; i++) {
+    Scroll *s = &scrolls[i];
+    if (y >= s->y && y < s->y + s->view && x >= s->x && x < s->x + s->w)
+      return s;
+  }
+  return NULL;
+}
+
+void ui_scroll_details(int delta) {
+  Scroll *s = &scrolls[SC_DETAILS];
+  scroll_set(s, s->top + delta);
+  app_dirty();
+}
+
 void ui_set_search(const char *s) {
   g_free(search);
   search = s && *s ? g_strdup(s) : NULL;
@@ -651,6 +710,7 @@ static void draw_list(int y, int x, int h, int w) {
   if (!n) {
     const char *msg = empty_msg();
     put(y + h / 2, x + MAX(2, (w - text_w(msg)) / 2), w - 4, C_DIM, msg);
+    scrolls[SC_LIST].view = 0;
     return;
   }
   int sel = sync_sel(list);
@@ -674,6 +734,10 @@ static void draw_list(int y, int x, int h, int w) {
     else
       draw_dev_row(y + 2 + i, x + 1, w - 2, list->pdata[*sc + i], *sc + i == sel);
   }
+  /* the list scrolls with the selection; its bar only shows and sets it */
+  Scroll *s = &scrolls[SC_LIST];
+  *s = (Scroll){.top = *sc, .len = n, .view = inner, .y = y + 2, .x = x, .w = w, .bar_x = x + w - 1};
+  scrollbar(SC_LIST);
   if (n > inner) {
     bg(C_BG);
     putf(y + h - 1, x + w - 12, 10, C_DIM, " %d/%d ", sel + 1, n);
@@ -1065,7 +1129,23 @@ static void draw_details(int y, int x, int h, int w) {
   for (int t = 0; view == V_DIAG && key && t < D_COUNT; t++)
     if (g_str_equal(diag_get(t)->name, key))
       dr = diag_get(t);
-  Cursor c = {.y = y + 1, .x = x + 2, .w = w - 4, .bottom = y + h - 1};
+  Scroll *s = &scrolls[SC_DETAILS];
+  if (!key) {
+    s->view = 0;
+  } else {
+    if (det_view != view || g_strcmp0(det_key, key) != 0) { /* new item or view starts at the top */
+      g_free(det_key);
+      det_key = g_strdup(key);
+      det_view = view;
+      s->top = s->len = 0;
+      s->follow = TRUE;
+    }
+    s->y = y + 1, s->x = x, s->w = w, s->bar_x = x + w - 1, s->view = h - 2;
+    /* len is from the last frame; diagnostics output follows its newest lines */
+    scroll_set(s, view == V_DIAG && s->follow ? s->len : s->top);
+    clip_top = y + 1, clip_bot = y + h - 1, y_shift = s->top;
+  }
+  Cursor c = {.y = y + 1, .x = x + 2, .w = w - 4, .bottom = G_MAXINT};
   bg(C_BG);
   if (d && view == V_TRAFFIC)
     traffic_details(&c, d);
@@ -1082,6 +1162,15 @@ static void draw_details(int y, int x, int h, int w) {
   else
     put(y + 2, x + 3, w - 6, C_DIM, view == V_WIFI ? "Select a network" : view == V_CONNECTIONS ? "Select a connection"
                                                                                            : "Select a device");
+  clip_top = G_MININT, clip_bot = G_MAXINT, y_shift = 0;
+  if (!key)
+    return;
+  int top = s->top;
+  s->len = c.y - (y + 1);
+  scroll_set(s, view == V_DIAG && s->follow ? s->len : s->top);
+  if (s->top != top)
+    app_dirty(); /* drawn with the last frame's length: redraw at the right offset */
+  scrollbar(SC_DETAILS);
 }
 
 /* ---------- header, log, footer ---------- */
@@ -1140,9 +1229,10 @@ static void draw_log(int y, int x, int h, int w) {
   box(y, x, h, w, C_BORDER, C_BG, " Events ", C_BLUE);
   GQueue *q = app_logs();
   int lines = h - 2;
-  GList *l = q->tail;
-  for (int i = 1; i < lines && l && l->prev; i++)
-    l = l->prev;
+  Scroll *s = &scrolls[SC_LOG];
+  s->len = q->length, s->view = lines, s->y = y + 1, s->x = x, s->w = w, s->bar_x = x + w - 1;
+  scroll_set(s, s->follow ? s->len : s->top); /* follow: newest at the bottom */
+  GList *l = g_queue_peek_nth_link(q, s->top);
   static const char *glyph[] = {"·", "✔", "⚠", "✖"};
   static const uint32_t col[] = {C_SUB, C_GREEN, C_YELLOW, C_RED};
   for (int row = 0; l && row < lines; l = l->next, row++) {
@@ -1154,10 +1244,11 @@ static void draw_log(int y, int x, int h, int w) {
     put(yy, x + 11, 1, col[e->level], glyph[e->level]);
     put(yy, x + 13, w - 15, e->level == LOG_INFO ? C_TEXT : col[e->level], e->msg);
   }
+  scrollbar(SC_LOG);
 }
 
 #define FOOTER_ROWS 2
-#define FOOTER_COLS 8
+#define FOOTER_COLS 9
 
 typedef struct {
   const char *key, *label;
@@ -1170,6 +1261,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "connect", 'c'},        {"d", "disconnect", 'd'}},
     {{"w", "Wi-Fi on/off", 'w'},   {"⇥", "view", NCKEY_TAB}},
+    {{"J", "details ↓", 'J'},      {"K", "details ↑", 'K'}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1180,6 +1272,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"S", "share (QR)", 'S'},     {NULL, NULL, 0}},
     {{"h", "hidden", 'h'},         {"H", "hotspot", 'H'}},
     {{"w", "Wi-Fi on/off", 'w'},   {"⇥", "view", NCKEY_TAB}},
+    {{"J", "details ↓", 'J'},      {"K", "details ↑", 'K'}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1187,6 +1280,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"c", "connect", 'c'},        {"d", "disconnect", 'd'}},
     {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
+    {{"J", "details ↓", 'J'},      {"K", "details ↑", 'K'}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1194,6 +1288,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "menu", NCKEY_ENTER},   {"↑↓", "select", 0}},
     {{"s", "scan", 's'},           {"i", "interface", 'i'}},
     {{"n", "ports (nmap)", 'n'},   {"⇥", "view", NCKEY_TAB}},
+    {{"J", "details ↓", 'J'},      {"K", "details ↑", 'K'}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1201,6 +1296,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"⏎", "run", NCKEY_ENTER},    {"↑↓", "select", 0}},
     {{"r", "run again", 'r'},      {"x", "stop", 'x'}},
     {{"⇥", "view", NCKEY_TAB},     {NULL, NULL, 0}},
+    {{"J", "details ↓", 'J'},      {"K", "details ↑", 'K'}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1210,6 +1306,7 @@ static const FooterKey footer_keys[V_COUNT][FOOTER_COLS][FOOTER_ROWS] = {
     {{"e", "edit", 'e'},    {"X", "delete", 'X'}},
     {{"W", "new WireGuard", 'W'},  {"I", "import VPN", 'I'}},
     {{"p", "WireGuard peers", 'p'}, {"⇥", "view", NCKEY_TAB}},
+    {{"J", "details ↓", 'J'},      {"K", "details ↑", 'K'}},
     {{"/", "search", '/'},         {"o", "settings", 'o'}},
     {{"?", "help", '?'},           {"q", "quit", 'q'}},
   },
@@ -1522,6 +1619,7 @@ uint32_t ui_mouse(const ncinput *ni) {
   gboolean button = ni->id >= NCKEY_BUTTON1 && ni->id <= NCKEY_BUTTON3;
   if (button && ni->evtype == NCTYPE_RELEASE) {
     button_down = FALSE;
+    sb_drag = NULL;
     return 0;
   }
   /* If a release got lost (button let go outside the window) the next real
@@ -1534,6 +1632,21 @@ uint32_t ui_mouse(const ncinput *ni) {
   gboolean drag = button && button_down;
   if (button)
     button_down = TRUE;
+  if (ni->id == NCKEY_MOTION)
+    sb_drag = NULL; /* motion without a held button: the release got lost */
+  if (!m && ni->id == NCKEY_BUTTON1 && (sb_drag || (!drag && h && h->kind == HIT_SCROLL))) {
+    if (!sb_drag)
+      sb_drag = &scrolls[h->value]; /* keeps tracking when the pointer leaves the bar */
+    if (sb_drag == &scrolls[SC_LIST]) { /* the list follows its selection */
+      g_autoptr(GPtrArray) list = visible();
+      int r = CLAMP(mouse_y - sb_drag->y, 0, sb_drag->view - 1);
+      select_idx(list, sb_drag->view > 1 ? r * (sb_drag->len - 1) / (sb_drag->view - 1) : 0);
+    } else {
+      scroll_set(sb_drag, scroll_pos(sb_drag, mouse_y));
+    }
+    app_dirty();
+    return 0;
+  }
 
   if (ni->id == NCKEY_MOTION || drag) {
     if (m && m->kind == M_MENU && h && h->kind == HIT_ITEM && m->sel != h->value)
@@ -1548,6 +1661,12 @@ uint32_t ui_mouse(const ncinput *ni) {
 
   if (ni->id == NCKEY_SCROLL_UP || ni->id == NCKEY_SCROLL_DOWN) {
     int delta = ni->id == NCKEY_SCROLL_UP ? -1 : 1;
+    Scroll *s = m ? NULL : scroll_at(mouse_y, mouse_x);
+    if (s && s != &scrolls[SC_LIST]) { /* the list keeps moving its selection */
+      scroll_set(s, s->top + delta * 2);
+      app_dirty();
+      return 0;
+    }
     if (!m)
       return delta < 0 ? NCKEY_UP : NCKEY_DOWN;
     if (m->kind == M_MENU && m->items->len) {

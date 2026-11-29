@@ -87,6 +87,7 @@ The extension finds the terminal window by its title ("Network Manager"), which 
 | `↑`/`↓` or `k`/`j` | Previous / next item |
 | `PgUp`/`PgDn` | Up / down 10 items |
 | `Home`/`g` · `End`/`G` | First / last item |
+| `J` / `K` | Scroll the details down / up |
 | `Tab` / `Shift+Tab` | Next / previous view |
 | `1` `2` `3` `4` `5` `6` | Devices · Wi-Fi · Connections · Traffic · Diagnostics · LAN |
 | `/` | Search |

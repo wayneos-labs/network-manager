@@ -1003,6 +1003,7 @@ static void show_help(void) {
           "w  Wi-Fi on/off    1-6  jump to a view    ⇥ / Shift+⇥  next / previous view\n"
           "↑↓/jk  select        PgUp/PgDn  page       g/G  first/last\n"
           "/  search    Esc  clear search    o  settings    q  quit\n"
+          "J/K  scroll the details · mouse wheel scrolls details and events · scrollbars can be dragged\n"
           "Mouse: click selects, right-click opens the menu. Header and footer are clickable.\n"
           "Shift+drag selects text.",
           NULL);
@@ -1188,6 +1189,8 @@ static void handle_key(const ncinput *ni) {
   case NCKEY_PGDOWN: ui_move(10); return;
   case NCKEY_HOME: case 'g': ui_move(-100000); return;
   case NCKEY_END: case 'G': ui_move(100000); return;
+  case 'J': ui_scroll_details(1); return;
+  case 'K': ui_scroll_details(-1); return;
   case NCKEY_TAB: set_view(ui_view() + (ncinput_shift_p(ni) ? -1 : 1)); return;
   case '1': case '2': case '3': case '4': case '5': case '6': set_view(k - '1'); return;
   case 'o': settings_menu(0); return;

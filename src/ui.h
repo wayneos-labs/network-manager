@@ -23,6 +23,7 @@ void ui_select_key(int view, const char *key); /* select an item of a view by it
  * (Connections), tool name (Diagnostics), address (LAN); NULL = none */
 const char *ui_selected_key(void);
 void ui_move(int delta);
+void ui_scroll_details(int delta);
 void ui_set_search(const char *s);
 
 /* Mouse event: updates hover/selection; returns a key to dispatch or 0. */
