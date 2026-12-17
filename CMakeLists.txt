@@ -59,3 +59,18 @@ install(CODE "
   message(STATUS \"Installing: \${dest}/network-manager.desktop\")
   file(WRITE \"\${dest}/network-manager.desktop\" \"\${desktop}\")
 ")
+
+# Ubuntu package: cd build && cpack -G DEB
+# "network-manager" is Ubuntu's NetworkManager package
+set(CPACK_PACKAGE_NAME network-manager-tui)
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Terminal network manager for NetworkManager")
+set(CPACK_PACKAGE_CONTACT "wayneos-labs <370196518+wayneos-labs@users.noreply.github.com>")
+set(CPACK_PACKAGING_INSTALL_PREFIX /usr)
+string(REPLACE "-" "~" CPACK_DEBIAN_PACKAGE_VERSION "${APP_VERSION}")
+set(CPACK_DEBIAN_PACKAGE_SECTION utils)
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE https://github.com/wayneos-labs/network-manager)
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "network-manager")
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "wireguard-tools, iputils-ping, mtr-tiny, curl, nmap")
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+include(CPack)

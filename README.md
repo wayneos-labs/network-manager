@@ -19,6 +19,18 @@ Interactive terminal network manager for Ubuntu. Talks to NetworkManager through
 - **LAN scan**: hosts on the local subnet with name, MAC and vendor, this machine and the gateway marked, phones with private addresses shown as "randomized MAC"; no root needed. Port scan of a host with `nmap -F`, or jump to ping/traceroute for it.
 - **Captive portals** are noticed: logged, shown in the header, and explained by the connectivity check.
 
+## Install a release
+
+Ubuntu 24.04: download the `.deb` from [Releases](https://github.com/wayneos-labs/network-manager/releases) and install it with apt, which also installs the required packages:
+
+```sh
+sudo apt install ./network-manager-tui_*_amd64.deb
+```
+
+The package is named `network-manager-tui` because `network-manager` is Ubuntu's NetworkManager package. The program is still `network-manager`.
+
+Each release also has a `.tar.gz` for `/usr/local` (`sudo tar -xzf network-manager-*-ubuntu24.04-amd64.tar.gz -C /usr/local`). It installs no dependencies.
+
 ## Requirements
 
 Ubuntu 24.04 (or similar) with NetworkManager.
