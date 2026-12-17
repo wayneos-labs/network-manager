@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(network-manager C)
+project(network-manager VERSION 0.1.0 LANGUAGES C)
+set(APP_VERSION "${PROJECT_VERSION}-alpha")
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -26,6 +27,7 @@ add_executable(network-manager
   src/lan.c
   src/config.c)
 target_link_libraries(network-manager PRIVATE PkgConfig::DEPS)
+target_compile_definitions(network-manager PRIVATE APP_VERSION="${APP_VERSION}")
 target_compile_options(network-manager PRIVATE -Wall -Wextra)
 # warn about libnm API newer than the target system's NetworkManager
 target_compile_definitions(network-manager PRIVATE

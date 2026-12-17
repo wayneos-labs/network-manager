@@ -1181,6 +1181,7 @@ static void draw_header(int cols) {
   bold(TRUE);
   int x = put(0, 1, cols, C_BLUE, " ⇅ Network Manager ") + 1;
   bold(FALSE);
+  x += put(0, x, cols - x, C_DIM, "v" APP_VERSION " ");
   for (int i = 0; i < V_COUNT; i++) {
     g_autofree char *v = g_strdup_printf(" %s ", view_names[i]);
     if (i == view) {
